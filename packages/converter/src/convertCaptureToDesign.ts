@@ -271,10 +271,11 @@ function convertRawNode(
   // TEXT node
   if (nodeType === 'TEXT') {
     const textContent = sanitizeText(raw.text ?? '');
-    const padL = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.left || 0) : 0;
-    const padR = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.right || 0) : 0;
-    const padT = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.top || 0) : 0;
-    const padB = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.bottom || 0) : 0;
+    const isSyntheticText = raw.tag === '#text';
+    const padL = !parentHasAutoLayout && !isSyntheticText ? Math.max(0, raw.geometry.padding.left || 0) : 0;
+    const padR = !parentHasAutoLayout && !isSyntheticText ? Math.max(0, raw.geometry.padding.right || 0) : 0;
+    const padT = !parentHasAutoLayout && !isSyntheticText ? Math.max(0, raw.geometry.padding.top || 0) : 0;
+    const padB = !parentHasAutoLayout && !isSyntheticText ? Math.max(0, raw.geometry.padding.bottom || 0) : 0;
     const textX = round2(relX + padL);
     const textY = round2(relY + padT);
     const textW = Math.max(1, round2(finalWidth - padL - padR));
@@ -895,23 +896,40 @@ function convertRawNode(
       }
     }
 
-    // Center single-line button & padded nav link labels vertically inside non-Auto-Layout frames
+    // Position single-line labels inside buttons, links, pills, badges & centered flex boxes
+    // using Chrome's exact Range glyph offset when measured, falling back to vertical centering!
     const effectiveLineH =
       typography?.lineHeightPx ??
       (typography ? typography.fontSize * 1.2 : innerHeight);
-    const centeredY =
-      !childAutoLayout && (isButton || isLink) && innerHeight > effectiveLineH + 2
-        ? round2(layout.padding.top + (innerHeight - effectiveLineH) / 2)
-        : layout.padding.top;
+    const isFlexCentered =
+      raw.layout.display.toLowerCase().includes('flex') &&
+      raw.layout.alignItems.toLowerCase() === 'center';
+    const shouldVertCenter = !childAutoLayout && (isButton || isLink || isFlexCentered);
+
+    let labelX = layout.padding.left;
+    let labelY = layout.padding.top;
+    if (
+      !childAutoLayout &&
+      raw.typography.measuredTextOffsetX !== undefined &&
+      raw.typography.measuredTextOffsetY !== undefined
+    ) {
+      labelX = round2(raw.typography.measuredTextOffsetX);
+      labelY = round2(raw.typography.measuredTextOffsetY);
+    } else if (shouldVertCenter && innerHeight > effectiveLineH + 2) {
+      labelY = round2(layout.padding.top + (innerHeight - effectiveLineH) / 2);
+    }
 
     const synthesizedLabel: DesignNode = {
       id: `${raw.id}-label`,
       type: 'TEXT',
       name: cleanLabel.slice(0, 40),
-      x: layout.padding.left,
-      y: Math.max(0, centeredY),
+      x: Math.max(0, labelX),
+      y: Math.max(0, labelY),
       width: innerWidth,
-      height: (isButton || isLink) && typography?.isSingleLine ? round2(Math.min(innerHeight, Math.max(effectiveLineH, typography.fontSize * 1.2))) : innerHeight,
+      height:
+        (isButton || isLink || isFlexCentered) && typography?.isSingleLine
+          ? round2(Math.min(innerHeight, Math.max(effectiveLineH, typography.fontSize * 1.2)))
+          : innerHeight,
       reconstructionStrategy: 'EDITABLE',
       fills:
         styles.textClippedFills.length > 0

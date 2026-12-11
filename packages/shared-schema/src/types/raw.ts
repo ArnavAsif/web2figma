@@ -94,9 +94,9 @@ export const DEFAULT_CAPTURE_OPTIONS: CaptureOptions = {
   captureVideoPosters: true,
   captureState: 'current',
   stateCaptureDelayMs: 0,
-  maxNodes: 4000,
-  maxDepth: 32,
-  maxScrollSteps: 45,
+  maxNodes: 12000,
+  maxDepth: 48,
+  maxScrollSteps: 70,
   scrollStepDelayMs: 180,
 };
 
@@ -166,6 +166,9 @@ export interface RawTypography {
   measuredLineCount?: number;
   /** Measured inline text glyph width via Range.getBoundingClientRect().width */
   measuredTextWidth?: number;
+  /** Exact offset of first glyph rect relative to element's border-box (left, top) */
+  measuredTextOffsetX?: number;
+  measuredTextOffsetY?: number;
 }
 
 export interface RawBorderSide {

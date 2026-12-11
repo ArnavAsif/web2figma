@@ -89,7 +89,14 @@ export function App() {
       .get([STORAGE_OPTIONS_KEY, STORAGE_THEME_KEY])
       .then((res) => {
         if (res[STORAGE_OPTIONS_KEY]) {
-          setOptions({ ...DEFAULT_CAPTURE_OPTIONS, ...res[STORAGE_OPTIONS_KEY] });
+          const merged = { ...DEFAULT_CAPTURE_OPTIONS, ...res[STORAGE_OPTIONS_KEY] };
+          // Automatically upgrade legacy v1.0-v1.7 default limits so existing users capture 100% of long pages
+          if (merged.maxNodes === 4000) merged.maxNodes = DEFAULT_CAPTURE_OPTIONS.maxNodes;
+          if (merged.maxScrollSteps === 25 || merged.maxScrollSteps === 45) {
+            merged.maxScrollSteps = DEFAULT_CAPTURE_OPTIONS.maxScrollSteps;
+          }
+          if (merged.maxDepth === 32) merged.maxDepth = DEFAULT_CAPTURE_OPTIONS.maxDepth;
+          setOptions(merged);
         }
         if (res[STORAGE_THEME_KEY] === 'dark' || res[STORAGE_THEME_KEY] === 'light') {
           setTheme(res[STORAGE_THEME_KEY]);

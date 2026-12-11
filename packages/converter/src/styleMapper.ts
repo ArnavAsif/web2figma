@@ -12,6 +12,7 @@ import {
   isVisibleColor,
   parseCssBackgroundLayers,
   parseCssColor,
+  parseRepeatingGradientDashedBorder,
   splitTopLevelCommas,
 } from './colorParser.js';
 import { parseCssClipPath, type ParsedClipPath } from './clipPathMapper.js';
@@ -530,11 +531,20 @@ export function mapVisualStyles(
     });
   }
 
-  // 3. Strokes (borders, with CSS outline mapped cleanly to OUTSIDE stroke when no border exists)
+  // 3. Strokes (borders, repeating-linear-gradient dashed divider lines, or CSS outline as OUTSIDE stroke)
   const strokes = mapBorderStrokes(raw, options);
   if (strokes.length === 0 && options.includeBordersAndShadows) {
-    const outlineStroke = parseOutlineStroke(raw.visual.outline);
-    if (outlineStroke) strokes.push(outlineStroke);
+    const dashedBgStroke = parseRepeatingGradientDashedBorder(
+      raw.visual.backgroundImage,
+      raw.visual.backgroundSize,
+      raw.visual.backgroundPosition,
+    );
+    if (dashedBgStroke) {
+      strokes.push(dashedBgStroke);
+    } else {
+      const outlineStroke = parseOutlineStroke(raw.visual.outline);
+      if (outlineStroke) strokes.push(outlineStroke);
+    }
   }
 
   // 4. Effects (box-shadows + filter blur + filter drop-shadow + backdrop-filter BACKGROUND_BLUR)

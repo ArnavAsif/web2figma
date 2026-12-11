@@ -59,7 +59,7 @@ function measureTextNodeMetrics(
   textNode: Text,
   parentRect: DOMRect,
   style: CSSStyleDeclaration,
-): { rect: DOMRect; lineCount?: number; firstLineIndentPx?: number } | null {
+): { rect: DOMRect; lineCount?: number; firstLineIndentPx?: number; isMeasuredFromRange: boolean } | null {
   try {
     const range = document.createRange();
     range.selectNodeContents(textNode);
@@ -93,7 +93,7 @@ function measureTextNodeMetrics(
       }
     }
     if (rect.width >= 0.5 && rect.height >= 0.5) {
-      return { rect, lineCount, firstLineIndentPx };
+      return { rect, lineCount, firstLineIndentPx, isMeasuredFromRange: true };
     }
   } catch {
     // Fall through to safe parent content box fallback
@@ -120,6 +120,7 @@ function measureTextNodeMetrics(
         toJSON: () => ({}),
       } as DOMRect,
       lineCount: undefined,
+      isMeasuredFromRange: false,
     };
   }
 
@@ -527,13 +528,21 @@ export async function traverseDomTree(
           if (combined) {
             directText = sanitizeText(combined);
             textNodes += 1;
-            // Measure actual browser line count & exact inline text width for pure leaf text nodes
+            // Measure actual browser line count, inline text width, and exact glyph box offset inside element
             const firstMeasured = measureTextNodeMetrics(directTextNodes[0]!, rect, style);
             if (firstMeasured?.lineCount !== undefined) {
               typography.measuredLineCount = firstMeasured.lineCount;
             }
-            if (firstMeasured && firstMeasured.rect.width >= 1) {
+            if (firstMeasured?.isMeasuredFromRange && firstMeasured.rect.width >= 1) {
               typography.measuredTextWidth = Number(firstMeasured.rect.width.toFixed(2));
+              const offX = firstMeasured.rect.left - rect.left;
+              const offY = firstMeasured.rect.top - rect.top;
+              if (Number.isFinite(offX) && offX >= -2 && offX < rect.width) {
+                typography.measuredTextOffsetX = Number(Math.max(0, offX).toFixed(2));
+              }
+              if (Number.isFinite(offY) && offY >= -2 && offY < rect.height) {
+                typography.measuredTextOffsetY = Number(Math.max(0, offY).toFixed(2));
+              }
             }
           }
         }
@@ -571,7 +580,13 @@ export async function traverseDomTree(
               classNames: [],
               isTextLeaf: true,
               text: sanitizeText(rawStr),
-              geometry: extractGeometry(effectiveRect, style, scrollX, scrollY),
+              // CRITICAL FIX: Synthetic #text nodes have ZERO CSS padding/margin of their own — their
+              // Range rect is ALREADY positioned inside the parent's padding! Never inherit parent padding!
+              geometry: {
+                ...extractGeometry(effectiveRect, style, scrollX, scrollY),
+                padding: { top: 0, right: 0, bottom: 0, left: 0 },
+                margin: { top: 0, right: 0, bottom: 0, left: 0 },
+              },
               typography: {
                 ...typography,
                 ...(measured.lineCount !== undefined ? { measuredLineCount: measured.lineCount } : {}),

@@ -206,9 +206,9 @@ export async function prepareFullPageForCapture(
         await sleep(options.scrollStepDelayMs, machine.signal);
         recordRevealedInViewport(revealedElements, viewportH);
 
-        // Update height, but cap runaway infinite-scroll growth at 3x initial height or 25,000px
+        // Update height, but cap runaway infinite-scroll growth at 3x initial height or 45,000px
         const updated = getFullPageDimensions();
-        const maxAllowedHeight = Math.min(25000, Math.max(initialDims.height * 3, 12000));
+        const maxAllowedHeight = Math.min(45000, Math.max(initialDims.height * 3, 20000));
         if (updated.height > maxAllowedHeight) {
           lastKnownHeight = maxAllowedHeight;
           warnings.push({

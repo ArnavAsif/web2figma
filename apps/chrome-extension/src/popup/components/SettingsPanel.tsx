@@ -98,17 +98,17 @@ export function SettingsPanel({
       <div className="settings-row">
         <div>
           <div className="settings-title">Max Captured Elements</div>
-          <div className="settings-desc">Prevents slowdowns on huge pages (500 – 10,000)</div>
+          <div className="settings-desc">Prevents slowdowns on huge pages (500 – 25,000)</div>
         </div>
         <input
           type="number"
           className="input"
           min={500}
-          max={10000}
+          max={25000}
           step={500}
           value={options.maxNodes}
           onChange={(e) => {
-            const val = Math.max(500, Math.min(10000, Number(e.target.value) || 4000));
+            const val = Math.max(500, Math.min(25000, Number(e.target.value) || 12000));
             onChangeOptions({ ...options, maxNodes: val });
           }}
         />
@@ -123,11 +123,11 @@ export function SettingsPanel({
           type="number"
           className="input"
           min={3}
-          max={60}
+          max={100}
           step={1}
           value={options.maxScrollSteps}
           onChange={(e) => {
-            const val = Math.max(3, Math.min(60, Number(e.target.value) || 25));
+            const val = Math.max(3, Math.min(100, Number(e.target.value) || 70));
             onChangeOptions({ ...options, maxScrollSteps: val });
           }}
         />

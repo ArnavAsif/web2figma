@@ -13,6 +13,7 @@ import {
   extractTransformRotation,
   parseCssClipPath,
   parseCssColor,
+  parseRepeatingGradientDashedBorder,
   parseSingleCssGradient,
 } from '@web2figma/converter';
 import {
@@ -869,7 +870,7 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
   });
 
   it('[v1.3.0 Heavy Animations & Tipalti fidelity] settles WAAPI finite entrances, pauses infinite marquees, locks scroll-revealed AOS/Framer sections without exposing hidden menus, unwraps <picture>, and handles planar matrix3d', async () => {
-    expect(APP_VERSION).toBe('1.7.0');
+    expect(APP_VERSION).toBe('1.8.0');
     expect(SCHEMA_VERSION).toBe('1.1.0');
     expect(DEFAULT_CAPTURE_OPTIONS.maxScrollSteps).toBeGreaterThanOrEqual(45);
 
@@ -1497,5 +1498,118 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
     const importer = new FigmaDesignImporter();
     await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
     expect(createdNodes.some((n) => n.isMask === true)).toBe(true);
+  });
+
+  it('[v1.8.0 Repeating-Gradient Dashed Borders, Zero-Padding Synthetic Text, Flex Pill Centering, Auto Layout Text Slot Width & Large Page Limits] eliminates gray FAQ gradient bars, prevents double-padded Log In text, vertically centers flex pills, keeps trailing FAQ + icons aligned, cushions substituted display headings, and supports 12,000+ node pages', async () => {
+    // 1. Default capture limits raised so large real-world pages capture 100% instead of stopping at ~70%
+    expect(DEFAULT_CAPTURE_OPTIONS.maxNodes).toBeGreaterThanOrEqual(12000);
+    expect(DEFAULT_CAPTURE_OPTIONS.maxScrollSteps).toBeGreaterThanOrEqual(70);
+
+    // 2. Repeating-linear-gradient 6px dashed divider MUST NOT become a giant gray gradient wash,
+    //    and MUST convert into a clean 1px Figma DASHED bottom stroke!
+    const repeatingRule =
+      'repeating-linear-gradient(90deg, rgba(0, 0, 0, 0.16) 0px, rgba(0, 0, 0, 0.16) 3px, rgba(0, 0, 0, 0) 3px, rgba(0, 0, 0, 0) 6px)';
+    expect(parseSingleCssGradient(repeatingRule)).toBeNull();
+    const dashedStroke = parseRepeatingGradientDashedBorder(repeatingRule, '100% 1px', '0% 100%');
+    expect(dashedStroke).not.toBeNull();
+    expect(dashedStroke?.style).toBe('DASHED');
+    expect(dashedStroke?.bottomWeight).toBe(1);
+    expect(dashedStroke?.dashPattern).toEqual([3, 3]);
+
+    // 3. End-to-end DOM capture reproducing:
+    //    (a) Musemind FAQ row with repeating-linear-gradient divider + horizontal flex button (`h3` 784px + `+` icon)
+    //    (b) Tipalti `Log In` mixed-content padded link (`padding: 16px 24px` + inline child)
+    //    (c) Musemind `Web Design` flex-centered pill (`padding: 0 15px; height: 25px; display: flex; align-items: center`)
+    //    (d) Large display heading ("Big challenge? Bring it on.") with custom webfont fallback
+    document.body.innerHTML = `
+      <div id="faq-row" style="width:838px;height:80px;background-repeat:no-repeat;background-position:0% 100%;background-size:100% 1px;">
+        <button id="faq-btn" style="display:flex;flex-direction:row;align-items:center;justify-content:space-between;width:838px;height:80px;background-color:transparent;border:none;padding:0;">
+          <h3 id="faq-question" style="font-size:20px;line-height:28px;color:rgb(20, 20, 20);text-align:left;">What does Musemind actually help businesses with?</h3>
+          <span id="faq-plus" style="font-size:24px;line-height:24px;color:rgb(20, 20, 20);">+</span>
+        </button>
+      </div>
+      <a id="tipalti-login" href="#login" style="display:inline-flex;align-items:center;justify-content:center;padding:16px 24px;background-color:rgb(17, 17, 17);color:rgb(255, 255, 255);border-radius:16px;font-size:16px;line-height:20px;">Log In<span id="login-icon" style="display:inline-block;width:12px;height:12px;"></span></a>
+      <span id="musemind-pill" style="display:flex;align-items:center;justify-content:center;padding:0px 15px;border:1px solid rgb(200, 200, 200);border-radius:999px;font-size:12px;line-height:15px;color:rgb(20, 20, 20);">Web Design</span>
+      <h2 id="cta-heading" style="font-family:'CustomDisplayFont', sans-serif;font-size:40px;line-height:44px;color:rgb(255, 255, 255);">Big challenge? Bring it on.</h2>
+    `;
+
+    const faqRow = document.getElementById('faq-row')!;
+    const faqBtn = document.getElementById('faq-btn')!;
+    const faqQ = document.getElementById('faq-question')!;
+    const faqPlus = document.getElementById('faq-plus')!;
+    const loginLink = document.getElementById('tipalti-login')!;
+    const loginIcon = document.getElementById('login-icon')!;
+    const pill = document.getElementById('musemind-pill')!;
+    const ctaHeading = document.getElementById('cta-heading')!;
+
+    assignRect(faqRow, 40, 20, 838, 80);
+    assignRect(faqBtn, 40, 20, 838, 80);
+    assignRect(faqQ, 40, 46, 784, 28);
+    assignRect(faqPlus, 854, 48, 24, 24);
+    assignRect(loginLink, 40, 140, 96, 56);
+    assignRect(loginIcon, 108, 162, 12, 12);
+    assignRect(pill, 40, 220, 99, 25);
+    assignRect(ctaHeading, 40, 280, 260, 88);
+
+    const baseStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+      const st = baseStyle(el);
+      if (el.id === 'faq-row') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'backgroundImage') return repeatingRule;
+            if (prop === 'backgroundSize') return '100% 1px';
+            if (prop === 'backgroundPosition') return '0% 100%';
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      return st;
+    }) as typeof window.getComputedStyle;
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // (a) FAQ row MUST have ZERO gradient fills and MUST carry the 1px DASHED bottom stroke!
+    const faqRowNode = findNode(design.root, (n) => n.metadata?.sourceId === 'faq-row');
+    expect(faqRowNode).toBeDefined();
+    expect(faqRowNode?.fills.some((f) => f.type === 'GRADIENT_LINEAR')).toBe(false);
+    expect(faqRowNode?.strokes.some((s) => s.style === 'DASHED' && s.bottomWeight === 1)).toBe(true);
+
+    // (b) Tipalti `Log In` synthetic #text child MUST NOT be double-padded into the bottom-right corner!
+    const loginNode = findNode(design.root, (n) => n.metadata?.sourceId === 'tipalti-login');
+    const loginText = loginNode?.children.find((c) => c.type === 'TEXT');
+    expect(loginText?.text).toBe('Log In');
+    expect(loginText?.x).toBeLessThan(30); // NOT 48px double-padded!
+    expect(loginText?.y).toBeLessThan(26); // NOT 35px pushed to bottom edge!
+
+    // (c) Musemind `Web Design` flex-centered pill MUST vertically center its label inside 25px height!
+    const pillNode = findNode(design.root, (n) => n.metadata?.sourceId === 'musemind-pill');
+    const pillText = pillNode?.children.find((c) => c.type === 'TEXT');
+    expect(pillText?.text).toBe('Web Design');
+    expect(pillText?.y).toBeGreaterThanOrEqual(4); // Centered (~5px), NOT stuck at y=0!
+
+    // (d) Figma Plugin: single-line TEXT inside HORIZONTAL Auto Layout preserves its 784px flex slot width
+    //     (so trailing `+` icon stays on the far right!) AND substituted 40px display heading gets width cushion!
+    const { createdNodes } = installV120MockFigma([{ family: 'Inter', style: 'Regular' }]);
+    const importer = new FigmaDesignImporter();
+    await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
+
+    const figmaFaqQ = createdNodes.find(
+      (n) => n.type === 'TEXT' && n.characters === 'What does Musemind actually help businesses with?',
+    );
+    expect(figmaFaqQ).toBeDefined();
+    expect(figmaFaqQ?.textAutoResize).toBe('NONE');
+    expect(Number(figmaFaqQ?.width)).toBe(784);
+
+    const figmaCtaHeading = createdNodes.find(
+      (n) => n.type === 'TEXT' && n.characters === 'Big challenge? Bring it on.',
+    );
+    expect(figmaCtaHeading).toBeDefined();
+    expect(Number(figmaCtaHeading?.width)).toBeGreaterThan(260);
   });
 });

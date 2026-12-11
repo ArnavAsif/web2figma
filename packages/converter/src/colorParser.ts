@@ -427,14 +427,128 @@ function parseColorStops(tokens: string[]): GradientStop[] {
 }
 
 /**
+ * Detects a repeating pixel-pattern `repeating-linear-gradient(...)` (e.g. `0px, 3px, 3px, 6px`)
+ * used to draw custom CSS dashed/dotted divider lines via `background-size: 100% 1px; background-position: bottom;`.
+ * Returns an exact Figma DASHED Stroke when matched, and prevents tiny repeating px patterns from
+ * stretching into giant full-box gradient washes!
+ */
+export function parseRepeatingGradientDashedBorder(
+  backgroundImage: string | undefined,
+  backgroundSize: string | undefined,
+  backgroundPosition: string | undefined,
+): import('@web2figma/shared-schema').Stroke | null {
+  if (!backgroundImage || !/repeating-linear-gradient\(/i.test(backgroundImage)) return null;
+
+  // Use balanced-parenthesis extraction so nested rgba(...)/rgb(...) inside stops never truncate early!
+  const layers = splitTopLevelCommas(backgroundImage);
+  let inner: string | null = null;
+  for (const layer of layers) {
+    const trimmed = layer.trim();
+    const m = /^repeating-linear-gradient\(([\s\S]+)\)$/i.exec(trimmed);
+    if (m && m[1]) {
+      inner = m[1];
+      break;
+    }
+  }
+  if (!inner) return null;
+
+  const args = splitTopLevelCommas(inner);
+  if (args.length < 3) return null;
+
+  let angleDeg = 180;
+  let stopStartIdx = 0;
+  const maybeAngle = parseDirectionAngleDeg(args[0]!);
+  if (maybeAngle !== null) {
+    angleDeg = maybeAngle;
+    stopStartIdx = 1;
+  }
+
+  // Extract visible stop color and px dash/gap lengths
+  let dashColor: RGBA | null = null;
+  const pxStops: Array<{ color: RGBA; px: number }> = [];
+  for (const tok of args.slice(stopStartIdx)) {
+    const pxMatch = /^(.*?)\s+(-?[\d.]+)px\s*$/i.exec(tok.trim());
+    if (!pxMatch) continue;
+    const c = parseCssColor(pxMatch[1]);
+    const pxVal = parseFloat(pxMatch[2]!);
+    if (c && Number.isFinite(pxVal)) {
+      pxStops.push({ color: c, px: pxVal });
+      if (!dashColor && isVisibleColor(c)) dashColor = c;
+    }
+  }
+
+  if (!dashColor || pxStops.length < 2) return null;
+  const maxStopPx = Math.max(...pxStops.map((s) => s.px));
+  if (maxStopPx <= 0 || maxStopPx > 40) return null;
+
+  // Determine dash & gap lengths
+  const firstTransparent = pxStops.find((s) => !isVisibleColor(s.color));
+  const dashLen = Math.max(1, Math.round(firstTransparent?.px ?? maxStopPx / 2));
+  const gapLen = Math.max(1, Math.round(Math.max(1, maxStopPx - dashLen)));
+
+  // Check background-size & background-position for a thin border line (<= 4px tall or wide)
+  const sizeParts = (backgroundSize || '').trim().toLowerCase().split(/\s+/);
+  const posLower = (backgroundPosition || '').trim().toLowerCase();
+  const normAngle = ((angleDeg % 360) + 360) % 360;
+  const isHorizontalLine =
+    normAngle === 90 || normAngle === 270 || (sizeParts[1] && /^[\d.]+px$/.test(sizeParts[1]) && parseFloat(sizeParts[1]) <= 4);
+
+  if (isHorizontalLine) {
+    const lineH =
+      sizeParts[1] && /^[\d.]+px$/.test(sizeParts[1]) ? Math.max(1, parseFloat(sizeParts[1])) : 1;
+    const isTop = posLower.includes('top') || posLower.endsWith(' 0%') || posLower.endsWith(' 0px');
+    return {
+      color: dashColor,
+      weight: lineH,
+      topWeight: isTop ? lineH : 0,
+      rightWeight: 0,
+      bottomWeight: isTop ? 0 : lineH,
+      leftWeight: 0,
+      align: 'INSIDE',
+      style: 'DASHED',
+      dashPattern: [dashLen, gapLen],
+    };
+  }
+
+  const lineW =
+    sizeParts[0] && /^[\d.]+px$/.test(sizeParts[0]) ? Math.max(1, parseFloat(sizeParts[0])) : 1;
+  const isRight = posLower.includes('right') || posLower.startsWith('100%');
+  return {
+    color: dashColor,
+    weight: lineW,
+    topWeight: 0,
+    rightWeight: isRight ? lineW : 0,
+    bottomWeight: 0,
+    leftWeight: isRight ? 0 : lineW,
+    align: 'INSIDE',
+    style: 'DASHED',
+    dashPattern: [dashLen, gapLen],
+  };
+}
+
+/**
  * Parses a single CSS gradient token (`linear-gradient(...)` or `radial-gradient(...)`).
  */
 export function parseSingleCssGradient(layer: string): GradientPaint | null {
   const trimmed = layer.trim();
-  const linearMatch = /^(?:repeating-)?linear-gradient\(([\s\S]+)\)$/i.exec(trimmed);
-  if (linearMatch && linearMatch[1]) {
-    const args = splitTopLevelCommas(linearMatch[1]);
+  const linearMatch = /^(repeating-)?linear-gradient\(([\s\S]+)\)$/i.exec(trimmed);
+  if (linearMatch && linearMatch[2]) {
+    const isRepeating = Boolean(linearMatch[1]);
+    const args = splitTopLevelCommas(linearMatch[2]);
     if (args.length < 2) return null;
+
+    // Never stretch tiny repeating px patterns (e.g. `repeating-linear-gradient(90deg, ... 3px, ... 6px)`
+    // used for custom 1px dotted borders!) into giant full-box gradient fills!
+    if (isRepeating) {
+      const pxVals = args
+        .map((a) => /(-?[\d.]+)px\s*$/i.exec(a.trim()))
+        .filter(Boolean)
+        .map((m) => parseFloat(m![1]!))
+        .filter(Number.isFinite);
+      if (pxVals.length >= 2 && Math.max(...pxVals) <= 40) {
+        return null;
+      }
+    }
 
     let angleDeg = 180; // CSS default is top -> bottom
     let stopStartIdx = 0;

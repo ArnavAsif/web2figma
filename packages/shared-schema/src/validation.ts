@@ -30,7 +30,7 @@ const VALID_NODE_TYPES = new Set<DesignNodeType>([
   'LINE',
 ]);
 
-const MAX_VALIDATION_NODES = 25000;
+const MAX_VALIDATION_NODES = 40000;
 const MAX_VALIDATION_DEPTH = 64;
 
 function isFiniteNumber(val: unknown): val is number {

@@ -79,6 +79,7 @@ function createMissingPlaceholder(
 async function createTextNode(
   node: DesignNode,
   ctx: GenerationContext,
+  parentLayoutMode: 'NONE' | 'HORIZONTAL' | 'VERTICAL' = 'NONE',
 ): Promise<TextNode> {
   const scale = ctx.options.scale;
   const textNode = figma.createText();
@@ -225,10 +226,37 @@ async function createTextNode(
 
   if (isSingleLine) {
     textNode.textAutoResize = 'WIDTH_AND_HEIGHT';
+    // CRITICAL FIX (Horizontal Auto Layout flex-slot width preservation):
+    // Inside a HORIZONTAL Auto Layout parent (e.g. FAQ question row `<h3>` 784px + `+` icon),
+    // letting WIDTH_AND_HEIGHT shrink `<h3>` from 784px down to 320px pulls the `+` icon left!
+    // Keep the exact browser slot width when targetW is wider than the natural single-line text width!
+    const naturalW = textNode.width;
+    const naturalH = textNode.height;
+    if (
+      parentLayoutMode === 'HORIZONTAL' &&
+      Number.isFinite(naturalW) &&
+      targetW > naturalW + 4
+    ) {
+      textNode.textAutoResize = 'NONE';
+      textNode.resize(targetW, Math.max(naturalH || targetH, targetH));
+    }
   } else {
-    // Multi-line paragraph: keep browser width + 2px subpixel safety cushion so orphan word wraps don't occur
+    // Multi-line paragraph/heading: add 2px subpixel cushion, plus a modest proportional cushion
+    // on large display headings when Figma substituted a wider fallback font (prevents 2-line headings
+    // like "Big challenge? Bring it on." from wrapping to 3 lines and crashing into buttons below!)
+    const fontWasSubstituted =
+      Boolean(typo?.fontFamily) &&
+      loadedFont.family.toLowerCase() !== typo!.fontFamily.toLowerCase();
+    const expectedLineEstimate = typo?.expectedLineCount ?? Math.round(targetH / Math.max(1, effectiveLineHeight));
+    const displayFallbackCushion =
+      fontWasSubstituted &&
+      parentLayoutMode === 'NONE' &&
+      fontSize >= 28 * scale &&
+      expectedLineEstimate <= 3
+        ? Math.min(fontSize * 0.65, targetW * 0.08)
+        : 0;
     textNode.textAutoResize = 'HEIGHT';
-    textNode.resize(Math.max(targetW + 2 * scale, fontSize * 0.75), targetH);
+    textNode.resize(Math.max(targetW + 2 * scale + displayFallbackCushion, fontSize * 0.75), targetH);
   }
 
   // Text fidelity diagnostic: compare expected browser lines vs actual Figma rendered lines
@@ -548,6 +576,7 @@ export async function generateFigmaNode(
   parentAutoLayout: boolean,
   ctx: GenerationContext,
   isRoot = false,
+  parentLayoutMode: 'NONE' | 'HORIZONTAL' | 'VERTICAL' = 'NONE',
 ): Promise<SceneNode | null> {
   if (ctx.cancelled) return null;
 
@@ -561,7 +590,7 @@ export async function generateFigmaNode(
 
   try {
     if (node.type === 'TEXT') {
-      const textNode = await createTextNode(node, ctx);
+      const textNode = await createTextNode(node, ctx, parentAutoLayout ? parentLayoutMode : 'NONE');
       parent.appendChild(textNode);
       positionChildInsideParent(textNode, node, parentAutoLayout, scale);
       ctx.created += 1;
@@ -670,9 +699,20 @@ export async function generateFigmaNode(
 
     // Generate children
     const createdChildren: SceneNode[] = [];
+    const childLayoutMode: 'NONE' | 'HORIZONTAL' | 'VERTICAL' =
+      useAutoLayout && (node.layoutMode === 'HORIZONTAL' || node.layoutMode === 'VERTICAL')
+        ? node.layoutMode
+        : 'NONE';
     for (const child of node.children) {
       if (ctx.cancelled) break;
-      const createdChild = await generateFigmaNode(child, frame, useAutoLayout, ctx, false);
+      const createdChild = await generateFigmaNode(
+        child,
+        frame,
+        useAutoLayout,
+        ctx,
+        false,
+        childLayoutMode,
+      );
       if (createdChild) createdChildren.push(createdChild);
     }
 

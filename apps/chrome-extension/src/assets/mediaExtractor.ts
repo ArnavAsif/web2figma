@@ -501,6 +501,7 @@ export function extractImageElement(
       alt: imgEl.alt || undefined,
       naturalWidth: naturalW,
       naturalHeight: naturalH,
+      objectFit: style.objectFit || undefined,
       svgMarkup: asset.svgMarkup,
       assetId: asset.id,
     };
@@ -755,7 +756,7 @@ export async function resolvePendingAssets(
 
   if (pending.length === 0) return;
 
-  const CONCURRENCY = 5;
+  const CONCURRENCY = 10;
   let completed = 0;
 
   for (let i = 0; i < pending.length; i += CONCURRENCY) {

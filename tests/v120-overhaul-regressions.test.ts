@@ -14,11 +14,17 @@ import {
   parseCssColor,
 } from '@web2figma/converter';
 import {
+  APP_VERSION,
   DEFAULT_CAPTURE_OPTIONS,
+  SCHEMA_VERSION,
   validateWeb2FigmaDocument,
   type DesignNode,
   type RawCaptureDocument,
 } from '@web2figma/shared-schema';
+import {
+  lockScrollRevealedElements,
+  pausePageAnimations,
+} from '../apps/chrome-extension/src/capture/captureState.js';
 import {
   extractCanvasImageFilter,
   extractImageElement,
@@ -857,5 +863,295 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
     expect(hairlineNode?.type).toBe('RECTANGLE');
     expect(hairlineNode?.width).toBeLessThan(3);
     expect(hairlineNode?.rotation).toBeCloseTo(10, 1);
+  });
+
+  it('[v1.3.0 Heavy Animations & Tipalti fidelity] settles WAAPI finite entrances, pauses infinite marquees, locks scroll-revealed AOS/Framer sections without exposing hidden menus, unwraps <picture>, and handles planar matrix3d', async () => {
+    expect(APP_VERSION).toBe('1.4.0');
+    expect(SCHEMA_VERSION).toBe('1.1.0');
+    expect(DEFAULT_CAPTURE_OPTIONS.maxScrollSteps).toBeGreaterThanOrEqual(45);
+
+    // 1. Planar matrix3d (perspective + GPU layer on Tipalti carousels) -> clean 0° with no false UNSUPPORTED_CSS
+    const planar3d = extractTransformRotation(
+      'matrix3d(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, -0.000666667, 0, 0, 0, 1)',
+    );
+    expect(planar3d.rotationDeg).toBe(0);
+    expect(planar3d.unsupported).toBeUndefined();
+
+    // 2. WAAPI settlement: finite entrance animations fast-forward via finish(), infinite marquees pause(),
+    //    and cleanup restores exact original state
+    let finiteFinished = false;
+    let infinitePaused = false;
+    let finitePlayedAgain = false;
+    const mockFiniteAnim = {
+      playState: 'running',
+      currentTime: 120,
+      effect: { getComputedTiming: () => ({ iterations: 1, activeDuration: 600 }) },
+      finish: () => {
+        finiteFinished = true;
+      },
+      pause: () => {},
+      play: () => {
+        finitePlayedAgain = true;
+      },
+    };
+    const mockInfiniteAnim = {
+      playState: 'running',
+      currentTime: 2400,
+      effect: { getComputedTiming: () => ({ iterations: Infinity, activeDuration: Infinity }) },
+      finish: () => {
+        throw new Error('Must never call finish() on infinite marquee animation');
+      },
+      pause: () => {
+        infinitePaused = true;
+      },
+      play: () => {},
+    };
+    const origGetAnimations = (document as unknown as { getAnimations?: unknown }).getAnimations;
+    Object.defineProperty(document, 'getAnimations', {
+      configurable: true,
+      value: () => [mockFiniteAnim, mockInfiniteAnim],
+    });
+
+    // 3. Scroll-reveal locking: AOS / Framer elements get locked to opacity: 1 while closed nav/modal/hidden stay hidden!
+    document.body.innerHTML = `
+      <header id="zero-h-header" style="display:flex;height:0px;">
+        <div id="fixed-nav" style="position:fixed;top:0;left:0;width:1440px;height:80px;background-color:#ffffff;">Tipalti</div>
+      </header>
+      <section id="aos-section" data-aos="fade-up" style="opacity:0;visibility:hidden;">
+        <h2>Trusted AI built for finance</h2>
+      </section>
+      <nav id="closed-megamenu" data-aos="fade-in" style="opacity:0;">Hidden Mega Menu</nav>
+      <div id="hidden-form-group" class="form-group hidden" style="opacity:0;">Hidden Field</div>
+      <figure id="hero-fig">
+        <picture id="hero-pic">
+          <source srcset="${PNG_DATA_URI}" type="image/png" />
+          <img id="hero-img" src="${PNG_DATA_URI}" alt="Tipalti AI cluster" loading="lazy" />
+        </picture>
+      </figure>
+    `;
+
+    const aosEl = document.getElementById('aos-section') as HTMLElement;
+    const closedNav = document.getElementById('closed-megamenu') as HTMLElement;
+    const hiddenField = document.getElementById('hidden-form-group') as HTMLElement;
+    const revealedSet = new Set<HTMLElement>([aosEl, hiddenField]);
+
+    const restoreAnims = pausePageAnimations(revealedSet);
+    try {
+      expect(finiteFinished).toBe(true);
+      expect(infinitePaused).toBe(true);
+      // AOS scroll-reveal section MUST be locked visible at opacity: 1
+      expect(aosEl.style.opacity).toBe('1');
+      expect(aosEl.style.visibility).toBe('visible');
+      // Closed nav mega-menu & `.hidden` form field MUST remain untouched (opacity: 0)
+      expect(closedNav.style.opacity).toBe('0');
+      expect(hiddenField.style.opacity).toBe('0');
+    } finally {
+      restoreAnims();
+      Object.defineProperty(document, 'getAnimations', {
+        configurable: true,
+        value: origGetAnimations,
+      });
+    }
+    // Cleanup MUST restore exact original inline styles and WAAPI play state!
+    expect(aosEl.style.opacity).toBe('0');
+    expect(aosEl.style.visibility).toBe('hidden');
+    expect(finitePlayedAgain).toBe(true);
+
+    // 4. Transparent <picture> unwrapping + zero-height fixed-navbar <header> check during full capture
+    const header = document.getElementById('zero-h-header')!;
+    const fixedNav = document.getElementById('fixed-nav')!;
+    const heroFig = document.getElementById('hero-fig')!;
+    const heroPic = document.getElementById('hero-pic')!;
+    const heroImg = document.getElementById('hero-img') as HTMLImageElement;
+    assignRect(header, 0, 0, 1440, 0);
+    assignRect(fixedNav, 0, 0, 1440, 80);
+    assignRect(aosEl, 0, 96, 1440, 300);
+    assignRect(aosEl.querySelector('h2')!, 40, 120, 600, 48);
+    assignRect(heroFig, 879, 159, 474, 474);
+    // Simulate Chrome's bogus 17px inline baseline strut on <picture>!
+    assignRect(heroPic, 879, 612, 474, 17);
+    assignRect(heroImg, 879, 159, 474, 474);
+    Object.defineProperty(heroImg, 'complete', { configurable: true, value: true });
+    Object.defineProperty(heroImg, 'naturalWidth', { configurable: true, value: 474 });
+    Object.defineProperty(heroImg, 'naturalHeight', { configurable: true, value: 474 });
+
+    const unlockOnly = lockScrollRevealedElements();
+    expect(aosEl.style.opacity).toBe('1');
+    unlockOnly();
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // Zero-height <header> MUST NOT use Auto Layout (keeps fixed navbar intact!)
+    const headerNode = findNode(design.root, (n) => n.metadata?.sourceId === 'zero-h-header');
+    expect(headerNode?.layoutMode).toBe('NONE');
+
+    // AOS section captured visibly in Stable Mode!
+    const aosText = findNode(
+      design.root,
+      (n) => n.type === 'TEXT' && n.text === 'Trusted AI built for finance',
+    );
+    expect(aosText).toBeDefined();
+
+    // <picture> unwrapped transparently so Hero <img> sits at exact (879, 159) with height 474 (NOT shifted by -453px!)
+    const picWrapper = findNode(design.root, (n) => n.metadata?.sourceId === 'hero-pic');
+    const imgNode = findNode(design.root, (n) => n.metadata?.sourceId === 'hero-img');
+    expect(picWrapper).toBeUndefined();
+    expect(imgNode?.type).toBe('IMAGE');
+    expect(imgNode?.x).toBe(879);
+    expect(imgNode?.y).toBe(159);
+    expect(imgNode?.height).toBe(474);
+  });
+
+  it('[v1.4.0 Header, Yellow Subheading Accent, Marquee Aspect Ratio & Unclipped Carousels] fixes inline <a><svg> logo strut, skips 1px collapsed search forms, renders colored/thick text-decoration underlines as accent bars, preserves SVG object-fit:contain aspect ratios, and keeps horizontal carousels unclipped', async () => {
+    // 1. Inline <a href="/"><svg></a> logo strut + collapsed 1px <form><input placeholder="Search"/></form>
+    document.body.innerHTML = `
+      <div id="nav-bar" style="display:flex;align-items:center;">
+        <a id="logo-link" href="https://tipalti.com/" style="display:inline;">
+          <svg id="logo-svg" width="92" height="46" viewBox="0 0 92 46"><rect width="92" height="46" fill="#000"/></svg>
+        </a>
+        <form id="collapsed-search" style="overflow:hidden;">
+          <input id="search-input" type="text" placeholder="Search" />
+        </form>
+      </div>
+      <p id="awards-tag" style="color:rgb(20, 20, 20);font-size:16px;text-decoration:underline;">Awards</p>
+      <div id="marquee-box" style="overflow:hidden;">
+        <img id="marquee-logo" src="${SVG_DATA_URI}" style="object-fit:contain;" />
+      </div>
+      <div id="carousel-clip" style="overflow-x:clip;overflow-y:visible;">
+        <div id="carousel-card-1">Card 1</div>
+        <div id="carousel-card-9">Card 9</div>
+      </div>
+    `;
+
+    const navBar = document.getElementById('nav-bar')!;
+    const logoLink = document.getElementById('logo-link')!;
+    const logoSvg = document.getElementById('logo-svg')!;
+    const collapsedForm = document.getElementById('collapsed-search')!;
+    const searchInput = document.getElementById('search-input')!;
+    const awardsTag = document.getElementById('awards-tag')!;
+    const marqueeBox = document.getElementById('marquee-box')!;
+    const marqueeLogo = document.getElementById('marquee-logo') as HTMLImageElement;
+    const carouselClip = document.getElementById('carousel-clip')!;
+    const carouselCard1 = document.getElementById('carousel-card-1')!;
+    const carouselCard9 = document.getElementById('carousel-card-9')!;
+
+    assignRect(navBar, 0, 0, 1440, 90);
+    // Simulate Chrome's bogus 17px baseline strut on inline <a> wrapping 46px <svg>!
+    assignRect(logoLink, 27, 49, 92, 17);
+    assignRect(logoSvg, 27, 17, 92, 46);
+    // Simulate collapsed 1px-wide search form!
+    assignRect(collapsedForm, 1141, 27, 1, 32);
+    assignRect(searchInput, 1141, 27, 1, 32);
+    assignRect(awardsTag, 124, 200, 800, 36);
+    assignRect(marqueeBox, 0, 300, 1440, 50);
+    assignRect(marqueeLogo, 20, 300, 100, 50);
+    Object.defineProperty(marqueeLogo, 'complete', { configurable: true, value: true });
+    Object.defineProperty(marqueeLogo, 'naturalWidth', { configurable: true, value: 681 });
+    Object.defineProperty(marqueeLogo, 'naturalHeight', { configurable: true, value: 133 });
+    assignRect(carouselClip, 24, 400, 1377, 500);
+    assignRect(carouselCard1, 24, 400, 425, 500);
+    assignRect(carouselCard9, 3200, 400, 425, 500);
+
+    // Emulate Chrome returning colored 5px yellow underline on #awards-tag and overflow-x:clip on #carousel-clip
+    const baseStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+      const st = baseStyle(el);
+      if (el.id === 'awards-tag') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'textDecorationLine' || prop === 'textDecoration') return 'underline';
+            if (prop === 'textDecorationColor') return 'rgb(255, 189, 1)';
+            if (prop === 'getPropertyValue') {
+              return (name: string) => {
+                if (name === 'text-decoration-color') return 'rgb(255, 189, 1)';
+                if (name === 'text-decoration-thickness') return '5px';
+                if (name === 'text-underline-offset') return '8px';
+                return target.getPropertyValue(name);
+              };
+            }
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      if (el.id === 'carousel-clip') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'overflowX') return 'clip';
+            if (prop === 'overflowY') return 'visible';
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      return st;
+    }) as typeof window.getComputedStyle;
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // Root frame stays unclipped so horizontal carousel cards remain visible in Figma!
+    expect(design.root.clipping).toBe(false);
+
+    // Logo <a> inherits its child SVG's true (y: 17, h: 46) rect instead of bogus (y: 49, h: 17)!
+    const logoLinkNode = findNode(design.root, (n) => n.metadata?.sourceId === 'logo-link');
+    expect(logoLinkNode?.y).toBe(17);
+    expect(logoLinkNode?.height).toBe(46);
+
+    // Collapsed 1px search form & its phantom "Search" placeholder MUST NOT appear!
+    expect(findNode(design.root, (n) => n.metadata?.sourceId === 'collapsed-search')).toBeUndefined();
+    expect(findNode(design.root, (n) => n.type === 'TEXT' && n.text === 'Search')).toBeUndefined();
+
+    // "Awards" subheading MUST render editable TEXT (no black Figma underline) + 5px yellow #FFBD01 RECTANGLE bar!
+    const awardsFrame = findNode(design.root, (n) => n.metadata?.sourceId === 'awards-tag');
+    expect(awardsFrame?.type).toBe('FRAME');
+    const awardsText = awardsFrame?.children.find((c) => c.type === 'TEXT');
+    const awardsBar = awardsFrame?.children.find((c) => c.type === 'RECTANGLE');
+    expect(awardsText?.text).toBe('Awards');
+    expect(awardsText?.typography?.textDecoration).toBe('NONE');
+    expect(awardsBar?.height).toBe(5);
+    const barFill = awardsBar?.fills[0];
+    expect(barFill?.type).toBe('SOLID');
+    if (barFill?.type === 'SOLID') {
+      expect(barFill.color.r).toBeCloseTo(1, 2);
+      expect(barFill.color.g).toBeCloseTo(189 / 255, 2);
+      expect(barFill.color.b).toBeCloseTo(1 / 255, 2);
+    }
+
+    // Marquee overflow:hidden box stays clipped, while horizontal overflow-x:clip carousel stays unclipped!
+    const marqueeNode = findNode(design.root, (n) => n.metadata?.sourceId === 'marquee-box');
+    const carouselNode = findNode(design.root, (n) => n.metadata?.sourceId === 'carousel-clip');
+    expect(marqueeNode?.clipping).toBe(true);
+    expect(carouselNode?.clipping).toBe(false);
+
+    // SVG marquee logo carries objectFit='contain' & preserves 681x133 aspect ratio inside 100x50 slot in Figma!
+    const logoVec = findNode(design.root, (n) => n.metadata?.sourceId === 'marquee-logo');
+    expect(logoVec?.type).toBe('VECTOR');
+    expect(logoVec?.metadata?.objectFit).toBe('contain');
+
+    const { createdNodes } = installV120MockFigma([{ family: 'Inter', style: 'Regular' }]);
+    const origCreateFromSvg = (globalThis as unknown as { figma: { createNodeFromSvg: (s: string) => unknown } }).figma.createNodeFromSvg;
+    (globalThis as unknown as { figma: { createNodeFromSvg: (s: string) => unknown } }).figma.createNodeFromSvg = (svg: string) => {
+      const f = origCreateFromSvg(svg) as { width: number; height: number };
+      if (svg.includes('rx=')) {
+        f.width = 681;
+        f.height = 133;
+      }
+      return f;
+    };
+    const importer = new FigmaDesignImporter();
+    await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
+    const fittedGraphic = createdNodes.find(
+      (n) => typeof n.name === 'string' && n.name.endsWith('Graphic'),
+    );
+    expect(fittedGraphic).toBeDefined();
+    expect(fittedGraphic?.width).toBeCloseTo(100, 1);
+    expect(fittedGraphic?.height).toBeCloseTo((133 / 681) * 100, 0);
   });
 });

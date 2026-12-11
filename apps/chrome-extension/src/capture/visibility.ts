@@ -53,6 +53,21 @@ export function isElementHidden(
     return true;
   }
 
+  // Collapsed hidden containers / search bars / accordions (e.g. `<form style="width: 1px; overflow: hidden">`
+  // containing `<input placeholder="Search">` whose text would otherwise spill out over adjacent navbar icons!)
+  const tagLower = el.tagName.toLowerCase();
+  const isFormControl = tagLower === 'input' || tagLower === 'textarea' || tagLower === 'select';
+  const ox = (style.overflowX || style.overflow || '').toLowerCase();
+  const oy = (style.overflowY || style.overflow || '').toLowerCase();
+  const clipsX = ox === 'hidden' || ox === 'clip';
+  const clipsY = oy === 'hidden' || oy === 'clip';
+  if (
+    (rect.width <= 2 && (tagLower === 'form' || isFormControl || (clipsX && el.children.length > 0))) ||
+    (rect.height <= 2 && (isFormControl || (clipsY && el.children.length > 0)))
+  ) {
+    return true;
+  }
+
   // Skip broken invisible decorative <img> elements (complete=true, 0x0 natural size, empty alt, no lazy data-src)
   // Chrome renders these invisibly, so emitting a placeholder box creates bogus white squares in Figma.
   if (el.tagName.toLowerCase() === 'img') {

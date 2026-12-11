@@ -240,24 +240,77 @@ async function createTextNode(
   return textNode;
 }
 
+/**
+ * Resizes a `figma.createNodeFromSvg()` frame into the target box while honoring CSS `object-fit: contain`
+ * (or natural aspect ratio on `<img src="*.svg">` logos) so wide logos in `100x50` marquee slots
+ * NEVER get stretched tall and skinny!
+ */
+function fitSvgFrameToNodeBox(
+  svgFrame: FrameNode,
+  node: DesignNode,
+  scale: number,
+): FrameNode {
+  const targetW = clampDim(node.width * scale);
+  const targetH = clampDim(node.height * scale);
+  const natW = svgFrame.width > 0 ? svgFrame.width : (node.metadata?.naturalWidth ?? targetW);
+  const natH = svgFrame.height > 0 ? svgFrame.height : (node.metadata?.naturalHeight ?? targetH);
+
+  const objectFit = (node.metadata?.objectFit ?? '').toLowerCase().trim();
+  const isImgSourced = node.metadata?.sourceTag?.toLowerCase() === 'img';
+  const shouldContain =
+    objectFit === 'contain' ||
+    objectFit === 'scale-down' ||
+    (isImgSourced && objectFit !== 'fill' && objectFit !== 'cover');
+
+  const natRatio = natW / Math.max(0.01, natH);
+  const boxRatio = targetW / Math.max(0.01, targetH);
+  const ratioDiffers = Math.abs(natRatio - boxRatio) / Math.max(natRatio, boxRatio, 0.01) > 0.05;
+
+  if (shouldContain && ratioDiffers && natW > 0 && natH > 0) {
+    const fitScale = Math.min(targetW / natW, targetH / natH);
+    const fitW = clampDim(natW * fitScale);
+    const fitH = clampDim(natH * fitScale);
+
+    const wrapper = figma.createFrame();
+    wrapper.name = node.name || 'Vector';
+    wrapper.resize(targetW, targetH);
+    wrapper.fills = [];
+    wrapper.clipsContent = false;
+    wrapper.opacity = Math.max(0, Math.min(1, node.opacity));
+
+    svgFrame.name = `${node.name || 'Vector'} Graphic`;
+    svgFrame.resize(fitW, fitH);
+    wrapper.appendChild(svgFrame);
+    svgFrame.x = (targetW - fitW) / 2;
+    svgFrame.y = (targetH - fitH) / 2;
+
+    applyEffects(wrapper, node.effects, scale);
+    applyBlendMode(wrapper, node.blendMode);
+    applyRotation(wrapper, node.rotation);
+    return wrapper;
+  }
+
+  svgFrame.name = node.name || 'Vector';
+  svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
+  svgFrame.resize(targetW, targetH);
+  applyEffects(svgFrame, node.effects, scale);
+  applyBlendMode(svgFrame, node.blendMode);
+  applyRotation(svgFrame, node.rotation);
+  return svgFrame;
+}
+
 function createImageNode(node: DesignNode, ctx: GenerationContext): SceneNode {
   const scale = ctx.options.scale;
 
   // Safety net: if an IMAGE node's asset resolved to SVG (e.g. external .svg <img> or legacy v1.0/v1.1 export),
-  // render it as crisp Figma vectors instead of a missing-asset placeholder!
+  // render it as crisp Figma vectors with preserved aspect ratio instead of stretching or using a placeholder!
   const svgFallback = node.imageAssetId
     ? ctx.imageStore.getSvgMarkup(node.imageAssetId)
     : undefined;
   if (svgFallback) {
     try {
       const svgFrame = figma.createNodeFromSvg(svgFallback);
-      svgFrame.name = node.name || 'Vector';
-      svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
-      svgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
-      applyEffects(svgFrame, node.effects, scale);
-      applyBlendMode(svgFrame, node.blendMode);
-      applyRotation(svgFrame, node.rotation);
-      return svgFrame;
+      return fitSvgFrameToNodeBox(svgFrame, node, scale);
     } catch {
       // Continue to raster/placeholder handling
     }
@@ -294,13 +347,7 @@ function createVectorNode(node: DesignNode, ctx: GenerationContext): SceneNode {
   if (svgMarkup) {
     try {
       const svgFrame = figma.createNodeFromSvg(svgMarkup);
-      svgFrame.name = node.name || 'Vector';
-      svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
-      svgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
-      applyEffects(svgFrame, node.effects, scale);
-      applyBlendMode(svgFrame, node.blendMode);
-      applyRotation(svgFrame, node.rotation);
-      return svgFrame;
+      return fitSvgFrameToNodeBox(svgFrame, node, scale);
     } catch (err) {
       ctx.warnings.push(
         `SVG "${node.name}" could not be parsed by Figma (${err instanceof Error ? err.message : 'invalid SVG'}); used vector placeholder.`,

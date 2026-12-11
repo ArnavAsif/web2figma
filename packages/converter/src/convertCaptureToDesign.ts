@@ -15,6 +15,7 @@ import {
   type Web2FigmaDocument,
 } from '@web2figma/shared-schema';
 import { buildQualityReport } from './fidelityValidator.js';
+import { isVisibleColor, parseCssColor } from './colorParser.js';
 import { mapLayout } from './layoutMapper.js';
 import {
   assignRepeatedSiblingNames,
@@ -61,6 +62,84 @@ function parseOptionalZIndex(z: string | undefined): number | undefined {
 
 function resolveStrategy(unsupportedCss: Record<string, string>): ReconstructionStrategy {
   return Object.keys(unsupportedCss).length > 0 ? 'HYBRID_PARTIAL' : 'EDITABLE';
+}
+
+function colorsDifferSignificantly(
+  a: { r: number; g: number; b: number; a: number },
+  b: { r: number; g: number; b: number; a: number },
+): boolean {
+  return (
+    Math.abs(a.r - b.r) > 0.08 ||
+    Math.abs(a.g - b.g) > 0.08 ||
+    Math.abs(a.b - b.b) > 0.08
+  );
+}
+
+function parseOptionalPx(raw: string | undefined, fontSize: number): number | undefined {
+  if (!raw) return undefined;
+  const t = raw.trim().toLowerCase();
+  if (!t || t === 'auto' || t === 'from-font' || t === 'normal') return undefined;
+  if (t.endsWith('px')) {
+    const v = parseFloat(t);
+    return Number.isFinite(v) ? v : undefined;
+  }
+  if (t.endsWith('em')) {
+    const v = parseFloat(t);
+    return Number.isFinite(v) ? v * fontSize : undefined;
+  }
+  const v = parseFloat(t);
+  return Number.isFinite(v) ? v : undefined;
+}
+
+/**
+ * Checks whether a CSS underlined text node uses a custom `text-decoration-color` or thick
+ * `text-decoration-thickness` (e.g. `text-decoration: underline 5px rgb(255, 189, 1)` on subheadings)
+ * that Figma's native 1px monochrome `textDecoration = 'UNDERLINE'` cannot represent.
+ */
+function resolveCustomUnderlineSpec(
+  raw: RawElementNode,
+  typography: import('@web2figma/shared-schema').TypographyStyle | undefined,
+  textContent: string,
+  boxWidth: number,
+  boxHeight: number,
+): { color: import('@web2figma/shared-schema').RGBA; thickness: number; offsetY: number; barWidth: number; barX: number } | null {
+  if (!typography || typography.textDecoration !== 'UNDERLINE' || !textContent.trim()) {
+    return null;
+  }
+  // Only synthesize a crisp accent bar when the browser did not wrap the text across multiple lines
+  if (textContent.includes('\n') || (raw.typography.measuredLineCount ?? 1) > 1 || textContent.length > 90) {
+    return null;
+  }
+
+  const parsedDecColor = parseCssColor(raw.typography.textDecorationColor);
+  const decColor = isVisibleColor(parsedDecColor) ? parsedDecColor! : typography.color;
+  const thicknessPx = parseOptionalPx(raw.typography.textDecorationThickness, typography.fontSize);
+  const hasCustomColor = isVisibleColor(parsedDecColor) && colorsDifferSignificantly(decColor, typography.color);
+  const hasThickBar = thicknessPx !== undefined && thicknessPx >= 2.2;
+
+  if (!hasCustomColor && !hasThickBar) return null;
+
+  const thickness = round2(Math.max(1.5, thicknessPx ?? 2));
+  const underlineOffset = parseOptionalPx(raw.typography.textUnderlineOffset, typography.fontSize) ?? Math.max(3, typography.fontSize * 0.25);
+  const measuredW = raw.typography.measuredTextWidth;
+  const estimatedW = Math.min(boxWidth, Math.max(12, textContent.length * typography.fontSize * 0.56));
+  const barWidth = round2(
+    Math.max(8, Math.min(boxWidth, measuredW && measuredW >= 4 ? measuredW : estimatedW)),
+  );
+
+  let barX = 0;
+  if (typography.textAlignHorizontal === 'CENTER') {
+    barX = round2(Math.max(0, (boxWidth - barWidth) / 2));
+  } else if (typography.textAlignHorizontal === 'RIGHT') {
+    barX = round2(Math.max(0, boxWidth - barWidth));
+  }
+
+  const baselineY = typography.lineHeightPx
+    ? Math.min(boxHeight, (typography.lineHeightPx + typography.fontSize) / 2)
+    : typography.fontSize * 1.15;
+  const offsetY = round2(Math.max(typography.fontSize * 0.9, baselineY + underlineOffset - thickness * 0.35));
+
+  return { color: decColor, thickness, offsetY, barWidth, barX };
 }
 
 function convertRawNode(
@@ -193,6 +272,113 @@ function convertRawNode(
         ? parseTextShadows(raw.typography.textShadow ?? raw.visual.textShadow)
         : []),
     ];
+
+    // CRITICAL FIX (Colored/Thick `text-decoration: underline 5px rgb(255, 189, 1)`):
+    // Figma's native `textDecoration = 'UNDERLINE'` only draws a 1px underline in the text's own color!
+    // When CSS uses a custom underline color or thick accent bar, wrap editable TEXT + crisp RECTANGLE bar.
+    const customUnderline = resolveCustomUnderlineSpec(
+      raw,
+      typography,
+      textContent,
+      Math.max(1, finalWidth),
+      Math.max(1, finalHeight),
+    );
+    if (customUnderline && typography) {
+      const cleanTypo = { ...typography, textDecoration: 'NONE' as const };
+      const frameH = round2(
+        Math.max(Math.max(1, finalHeight), customUnderline.offsetY + customUnderline.thickness),
+      );
+      const textChild: DesignNode = {
+        id: `${raw.id}-text`,
+        type: 'TEXT',
+        name,
+        x: 0,
+        y: 0,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        reconstructionStrategy: strategy,
+        fills:
+          styles.textClippedFills.length > 0
+            ? styles.textClippedFills
+            : [{ type: 'SOLID', color: cleanTypo.color, visible: true }],
+        strokes: [],
+        effects: textEffects,
+        opacity: 1,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'AUTO',
+        counterAxisSizingMode: 'AUTO',
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        typography: cleanTypo,
+        text: textContent,
+        children: [],
+        metadata: { sourceTag: raw.tag },
+      };
+      const barChild: DesignNode = {
+        id: `${raw.id}-underline`,
+        type: 'RECTANGLE',
+        name: `${name} Underline`,
+        x: customUnderline.barX,
+        y: customUnderline.offsetY,
+        width: customUnderline.barWidth,
+        height: customUnderline.thickness,
+        reconstructionStrategy: 'EDITABLE',
+        fills: [{ type: 'SOLID', color: customUnderline.color, visible: true }],
+        strokes: [],
+        effects: [],
+        opacity: 1,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        children: [],
+        metadata: { sourceTag: '#underline' },
+      };
+      return {
+        id: raw.id,
+        type: 'FRAME',
+        name,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: frameH,
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: strategy,
+        fills: [],
+        strokes: [],
+        effects: [],
+        opacity: styles.opacity,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        children: [textChild, barChild],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          role: raw.role,
+          href: raw.href,
+          isPseudo: raw.isPseudo,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+        },
+      };
+    }
+
     return {
       id: raw.id,
       type: 'TEXT',
@@ -285,6 +471,9 @@ function convertRawNode(
           sourceId: raw.elementId,
           sourceClasses: raw.classNames,
           alt: raw.media?.alt,
+          ...(raw.media?.objectFit ? { objectFit: raw.media.objectFit } : {}),
+          ...(raw.media?.naturalWidth ? { naturalWidth: raw.media.naturalWidth } : {}),
+          ...(raw.media?.naturalHeight ? { naturalHeight: raw.media.naturalHeight } : {}),
           positionMode: posMode,
           ...(zIndex !== undefined ? { zIndex } : {}),
           ...(Object.keys(styles.unsupportedCss).length > 0
@@ -441,6 +630,10 @@ function convertRawNode(
         sourceTag: raw.tag,
         sourceId: raw.elementId,
         sourceClasses: raw.classNames,
+        ...(raw.media?.alt ? { alt: raw.media.alt } : {}),
+        ...(raw.media?.objectFit ? { objectFit: raw.media.objectFit } : {}),
+        ...(raw.media?.naturalWidth ? { naturalWidth: raw.media.naturalWidth } : {}),
+        ...(raw.media?.naturalHeight ? { naturalHeight: raw.media.naturalHeight } : {}),
         positionMode: posMode,
         ...(zIndex !== undefined ? { zIndex } : {}),
         ...(Object.keys(styles.unsupportedCss).length > 0
@@ -733,7 +926,7 @@ function convertRawNode(
     effects: styles.effects,
     opacity: styles.opacity,
     cornerRadius: styles.cornerRadius,
-    clipping: isRoot ? true : styles.clipping,
+    clipping: isRoot ? false : styles.clipping,
     layoutMode: layout.layoutMode,
     primaryAxisSizingMode: layout.primaryAxisSizingMode,
     counterAxisSizingMode: layout.counterAxisSizingMode,

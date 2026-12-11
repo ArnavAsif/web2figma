@@ -96,7 +96,7 @@ export const DEFAULT_CAPTURE_OPTIONS: CaptureOptions = {
   stateCaptureDelayMs: 0,
   maxNodes: 4000,
   maxDepth: 32,
-  maxScrollSteps: 25,
+  maxScrollSteps: 45,
   scrollStepDelayMs: 180,
 };
 
@@ -152,6 +152,9 @@ export interface RawTypography {
   textAlign: string;
   textTransform: string;
   textDecoration: string;
+  textDecorationColor?: string;
+  textDecorationThickness?: string;
+  textUnderlineOffset?: string;
   textShadow?: string;
   fontVariationSettings?: string;
   webkitTextFillColor?: string;
@@ -161,6 +164,8 @@ export interface RawTypography {
   fontLoaded?: boolean;
   /** Measured line count in the browser via Range.getClientRects() or box height */
   measuredLineCount?: number;
+  /** Measured inline text glyph width via Range.getBoundingClientRect().width */
+  measuredTextWidth?: number;
 }
 
 export interface RawBorderSide {

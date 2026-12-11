@@ -254,7 +254,10 @@ describe('Advanced v1.1.0 Web2Figma Engine Upgrades', () => {
     expect(rot.rotationDeg).toBeCloseTo(45, 0);
     expect(rot.unsupported).toBeUndefined();
 
-    const mat3d = extractTransformRotation('matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)');
+    // True 3D tilt (rotateX(45deg)) cannot be represented in 2D Figma and must report unsupported CSS
+    const mat3d = extractTransformRotation(
+      'matrix3d(1,0,0,0,0,0.7071,0.7071,0,0,-0.7071,0.7071,0,0,0,0,1)',
+    );
     expect(mat3d.unsupported).toBeDefined();
   });
 

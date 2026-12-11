@@ -182,6 +182,9 @@ export interface NodeMetadata {
   role?: string;
   href?: string;
   alt?: string;
+  objectFit?: string;
+  naturalWidth?: number;
+  naturalHeight?: number;
   isButton?: boolean;
   isLink?: boolean;
   isPseudo?: 'before' | 'after';

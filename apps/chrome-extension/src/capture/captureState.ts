@@ -1,10 +1,176 @@
 import { EXTENSION_IGNORE_ATTR } from './visibility.js';
 
+const SCROLL_REVEAL_SELECTOR = [
+  '[data-aos]',
+  '.aos-init',
+  '.elementor-invisible',
+  '.wow',
+  '[data-sal]',
+  '[data-scroll-reveal]',
+  '[data-framer-appear-id]',
+].join(', ');
+
+const GENUINELY_HIDDEN_ANCESTOR_SELECTOR = [
+  '[hidden]',
+  '[aria-hidden="true"]',
+  'nav',
+  '[role="menu"]',
+  '[role="menubar"]',
+  '[role="dialog"]',
+  '[role="alertdialog"]',
+  'dialog:not([open])',
+  '.modal',
+  '.dropdown-menu',
+  '.submenu',
+  '.mega-menu',
+  '.js-megamenu',
+  '#onetrust-consent-sdk',
+  '.ot-hide',
+].join(', ');
+
+interface SavedInlineRevealStyle {
+  el: HTMLElement;
+  opacity: string;
+  opacityPriority: string;
+  visibility: string;
+  visibilityPriority: string;
+}
+
+interface SavedWebAnimationState {
+  anim: Animation;
+  playState: AnimationPlayState;
+  currentTime: CSSNumberish | null;
+}
+
+function isInsideGenuinelyHiddenContext(el: Element): boolean {
+  if (el.closest(GENUINELY_HIDDEN_ANCESTOR_SELECTOR)) return true;
+  if (el.classList.contains('hidden') || el.classList.contains('sr-only') || el.classList.contains('visually-hidden')) {
+    return true;
+  }
+  let cur: Element | null = el;
+  while (cur && cur !== document.body && cur !== document.documentElement) {
+    const cs = window.getComputedStyle(cur);
+    if (cs.display === 'none') return true;
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
 /**
- * Temporarily pauses CSS animations and transitions so animated elements are captured
- * in a clean, stable visual frame. Always returns a cleanup function that restores the page.
+ * Reversibly locks scroll-revealed elements (elements observed visible during scroll sweep,
+ * plus unrevealed scroll-reveal library targets like AOS / Framer / Elementor / WOW / SAL)
+ * so scrolling back to top (0, 0) NEVER reverses GSAP ScrollTrigger / AOS / Framer sections back to opacity: 0.
+ * Always returns a cleanup function that restores every element's exact original inline styles.
  */
-export function pausePageAnimations(): () => void {
+export function lockScrollRevealedElements(
+  revealedDuringScroll?: ReadonlySet<HTMLElement>,
+): () => void {
+  const saved: SavedInlineRevealStyle[] = [];
+  const locked = new Set<HTMLElement>();
+
+  const lockEl = (el: HTMLElement): void => {
+    if (locked.has(el)) return;
+    if (isInsideGenuinelyHiddenContext(el)) return;
+    locked.add(el);
+    saved.push({
+      el,
+      opacity: el.style.getPropertyValue('opacity'),
+      opacityPriority: el.style.getPropertyPriority('opacity'),
+      visibility: el.style.getPropertyValue('visibility'),
+      visibilityPriority: el.style.getPropertyPriority('visibility'),
+    });
+    el.style.setProperty('opacity', '1', 'important');
+    el.style.setProperty('visibility', 'visible', 'important');
+  };
+
+  // 1. Lock every element observed visible while scrolled into view during full-page sweep
+  if (revealedDuringScroll) {
+    for (const el of revealedDuringScroll) {
+      if (el.isConnected) {
+        lockEl(el);
+      }
+    }
+  }
+
+  // 2. Settle any remaining explicit scroll-reveal library elements still stuck at opacity < 0.99
+  try {
+    const revealTargets = document.querySelectorAll<HTMLElement>(SCROLL_REVEAL_SELECTOR);
+    for (const el of Array.from(revealTargets)) {
+      const cs = window.getComputedStyle(el);
+      const op = parseFloat(cs.opacity);
+      if ((Number.isFinite(op) && op < 0.95) || cs.visibility === 'hidden') {
+        lockEl(el);
+      }
+    }
+  } catch {
+    // Best-effort selector query
+  }
+
+  return () => {
+    for (const item of saved) {
+      try {
+        if (item.opacity) {
+          item.el.style.setProperty('opacity', item.opacity, item.opacityPriority);
+        } else {
+          item.el.style.removeProperty('opacity');
+        }
+        if (item.visibility) {
+          item.el.style.setProperty('visibility', item.visibility, item.visibilityPriority);
+        } else {
+          item.el.style.removeProperty('visibility');
+        }
+      } catch {
+        // Best-effort cleanup
+      }
+    }
+  };
+}
+
+/**
+ * Temporarily stabilizes heavy CSS, Web Animations API (WAAPI), GSAP, Framer Motion, and scroll-reveal animations:
+ *   1. Fast-forwards finite entrance animations (`iterations !== Infinity`) to their settled final visible frame.
+ *   2. Pauses infinite looping animations (marquees, floating icons, pulse rings) in place.
+ *   3. Locks scroll-revealed elements so returning to top (0, 0) never re-hides lower sections.
+ * Always returns a cleanup function that completely restores the original page animations and inline styles.
+ */
+export function pausePageAnimations(
+  revealedDuringScroll?: ReadonlySet<HTMLElement>,
+): () => void {
+  // 1. Settle Web Animations API (CSS Animations, Transitions, Framer Motion / Motion One / WAAPI)
+  const savedAnims: SavedWebAnimationState[] = [];
+  if (typeof document !== 'undefined' && typeof document.getAnimations === 'function') {
+    try {
+      const animations = document.getAnimations();
+      for (const anim of animations) {
+        if (anim.playState === 'idle') continue;
+        const timing = anim.effect?.getComputedTiming?.();
+        const isInfinite =
+          timing?.iterations === Infinity ||
+          timing?.activeDuration === Infinity;
+
+        savedAnims.push({
+          anim,
+          playState: anim.playState,
+          currentTime: anim.currentTime,
+        });
+
+        try {
+          if (!isInfinite && anim.playState === 'running') {
+            // Fast-forward finite entrance animations (fade-in / slide-up / scale-in) to their final visible frame!
+            anim.finish();
+          } else {
+            anim.pause();
+          }
+        } catch {
+          // Some timeline-bound animations (e.g. ScrollTimeline) may throw on finish()/pause()
+        }
+      }
+    } catch {
+      // Ignore environments without full WAAPI support
+    }
+  }
+
+  // 2. Inject CSS stylesheet to freeze CSS animations & transitions and disable smooth scrolling
   const styleEl = document.createElement('style');
   styleEl.id = 'web2figma-pause-animations';
   styleEl.setAttribute(EXTENSION_IGNORE_ATTR, 'true');
@@ -15,16 +181,37 @@ export function pausePageAnimations(): () => void {
       transition-delay: 0s !important;
       scroll-behavior: auto !important;
     }
+    html, body {
+      scroll-behavior: auto !important;
+    }
   `;
   (document.head || document.documentElement).appendChild(styleEl);
 
+  // 3. Lock scroll-revealed elements so returning to y = 0 cannot reverse ScrollTrigger/AOS/Framer reveals
+  const unlockRevealed = lockScrollRevealedElements(revealedDuringScroll);
+
   return () => {
+    unlockRevealed();
     try {
       if (styleEl.parentNode) {
         styleEl.parentNode.removeChild(styleEl);
       }
     } catch {
       // Best-effort cleanup
+    }
+    for (const item of savedAnims) {
+      try {
+        if (item.currentTime !== null) {
+          item.anim.currentTime = item.currentTime;
+        }
+        if (item.playState === 'running') {
+          item.anim.play();
+        } else if (item.playState === 'paused') {
+          item.anim.pause();
+        }
+      } catch {
+        // Best-effort WAAPI restore
+      }
     }
   };
 }

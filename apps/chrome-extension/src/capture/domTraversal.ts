@@ -59,12 +59,13 @@ function measureTextNodeMetrics(
   textNode: Text,
   parentRect: DOMRect,
   style: CSSStyleDeclaration,
-): { rect: DOMRect; lineCount?: number } | null {
+): { rect: DOMRect; lineCount?: number; firstLineIndentPx?: number } | null {
   try {
     const range = document.createRange();
     range.selectNodeContents(textNode);
     const rect = range.getBoundingClientRect();
     let lineCount: number | undefined;
+    let firstLineIndentPx: number | undefined;
     if (typeof range.getClientRects === 'function') {
       const clientRects = Array.from(range.getClientRects()).filter(
         (r) => r.width >= 0.5 && r.height >= 0.5,
@@ -78,10 +79,21 @@ function measureTextNodeMetrics(
           }
         }
         lineCount = Math.max(1, lineTops.length);
+
+        // CRITICAL FIX (Mixed-inline multi-line text overlap):
+        // When a wrapped #text node starts mid-line right after an inline <span> (e.g. gradient span in <h1>),
+        // clientRects[0].left is much farther right than union rect.left (where line 2 starts).
+        // Recording `firstLineIndentPx = clientRects[0].left - rect.left` maps cleanly to Figma `paragraphIndent`!
+        if (lineCount > 1 && clientRects[0]) {
+          const indent = clientRects[0].left - rect.left;
+          if (indent >= 4) {
+            firstLineIndentPx = Number(indent.toFixed(2));
+          }
+        }
       }
     }
     if (rect.width >= 0.5 && rect.height >= 0.5) {
-      return { rect, lineCount };
+      return { rect, lineCount, firstLineIndentPx };
     }
   } catch {
     // Fall through to safe parent content box fallback
@@ -300,8 +312,58 @@ export async function traverseDomTree(
       return null;
     }
 
+    // Transparent `<picture>` unwrapping: `<picture>` defaults to `display: inline`, so Chrome's
+    // `getBoundingClientRect()` returns a bogus 17px baseline strut at the bottom of the image!
+    // Unwrap `<picture>` directly to its child `<img>` (while `resolveBestImageSource` still reads `<picture><source>`).
+    if (!isRoot && el.tagName.toLowerCase() === 'picture') {
+      const picStyle = styleCache.get(el);
+      const hasPicBg =
+        (picStyle.backgroundColor !== 'rgba(0, 0, 0, 0)' && picStyle.backgroundColor !== 'transparent') ||
+        (picStyle.backgroundImage && picStyle.backgroundImage !== 'none');
+      if (!hasPicBg && picStyle.display !== 'none') {
+        const innerImg = el.querySelector('img');
+        if (innerImg) {
+          return walk(innerImg, depth, false);
+        }
+      }
+    }
+
     const style = styleCache.get(el);
-    const rect = el.getBoundingClientRect();
+    let rect = el.getBoundingClientRect();
+
+    // CRITICAL FIX (Inline media wrappers like `<a href="/"><svg>Logo</svg></a>` or `<a href="/"><img/></a>`):
+    // Chrome gives `display: inline` anchors a bogus 17px-tall baseline strut at the bottom of the logo,
+    // shifting child SVGs/IMGs upward and clipping the top of navbar logos! Replace with union of media children.
+    if (
+      !isRoot &&
+      style.display === 'inline' &&
+      el.children.length > 0 &&
+      getDirectTextNodes(el).length === 0
+    ) {
+      const mediaKids = Array.from(el.children).filter((c) => {
+        const ct = c.tagName.toLowerCase();
+        return ct === 'svg' || ct === 'img' || ct === 'canvas' || ct === 'video' || ct === 'picture';
+      });
+      if (mediaKids.length === el.children.length) {
+        let minL = Infinity;
+        let minT = Infinity;
+        let maxR = -Infinity;
+        let maxB = -Infinity;
+        for (const mk of mediaKids) {
+          const target = mk.tagName.toLowerCase() === 'picture' ? mk.querySelector('img') ?? mk : mk;
+          const mr = target.getBoundingClientRect();
+          if (mr.width >= 0.5 && mr.height >= 0.5) {
+            minL = Math.min(minL, mr.left);
+            minT = Math.min(minT, mr.top);
+            maxR = Math.max(maxR, mr.right);
+            maxB = Math.max(maxB, mr.bottom);
+          }
+        }
+        if (Number.isFinite(minL) && maxR > minL && maxB > minT) {
+          rect = new DOMRect(minL, minT, maxR - minL, maxB - minT);
+        }
+      }
+    }
 
     if (!isRoot && isElementHidden(el, style, rect)) {
       return null;
@@ -446,10 +508,13 @@ export async function traverseDomTree(
           if (combined) {
             directText = sanitizeText(combined);
             textNodes += 1;
-            // Measure actual browser line count for pure leaf text nodes when Range.getClientRects() succeeds
+            // Measure actual browser line count & exact inline text width for pure leaf text nodes
             const firstMeasured = measureTextNodeMetrics(directTextNodes[0]!, rect, style);
             if (firstMeasured?.lineCount !== undefined) {
               typography.measuredLineCount = firstMeasured.lineCount;
+            }
+            if (firstMeasured && firstMeasured.rect.width >= 1) {
+              typography.measuredTextWidth = Number(firstMeasured.rect.width.toFixed(2));
             }
           }
         }
@@ -467,16 +532,36 @@ export async function traverseDomTree(
             if (!measured) continue;
             textIdx += 1;
             textNodes += 1;
+            // When a wrapped #text node starts mid-line (after an inline <span>), use the parent's full
+            // content width together with `textIndent` so Figma wraps Line 1 right after the span cleanly!
+            const padL = px(style.paddingLeft) + px(style.borderLeftWidth);
+            const padR = px(style.paddingRight) + px(style.borderRightWidth);
+            const parentContentW = Math.max(1, rect.width - padL - padR);
+            const effectiveRect =
+              measured.firstLineIndentPx && measured.firstLineIndentPx > 0
+                ? new DOMRect(
+                    measured.rect.left,
+                    measured.rect.top,
+                    Math.max(measured.rect.width, parentContentW),
+                    measured.rect.height,
+                  )
+                : measured.rect;
             children.push({
               id: `${id}-t${textIdx}`,
               tag: '#text',
               classNames: [],
               isTextLeaf: true,
               text: sanitizeText(rawStr),
-              geometry: extractGeometry(measured.rect, style, scrollX, scrollY),
+              geometry: extractGeometry(effectiveRect, style, scrollX, scrollY),
               typography: {
                 ...typography,
                 ...(measured.lineCount !== undefined ? { measuredLineCount: measured.lineCount } : {}),
+                ...(measured.firstLineIndentPx
+                  ? { textIndent: `${measured.firstLineIndentPx}px` }
+                  : {}),
+                ...(measured.rect.width >= 1
+                  ? { measuredTextWidth: Number(measured.rect.width.toFixed(2)) }
+                  : {}),
               },
               visual: {
                 ...visual,

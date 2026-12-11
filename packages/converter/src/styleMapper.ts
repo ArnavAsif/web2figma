@@ -120,6 +120,35 @@ export function extractTransformRotation(
 
   const trimmed = transform.trim();
   if (trimmed.startsWith('matrix3d(')) {
+    // Handle planar 3D matrices (e.g. `perspective(1500px)` / `translate3d(...)` GPU layers on carousels)
+    // cleanly without raising false UNSUPPORTED_CSS warnings when there is no X/Y 3D tilt!
+    const m3d = /^matrix3d\(\s*([^)]+)\s*\)$/i.exec(trimmed);
+    if (m3d && m3d[1]) {
+      const nums = m3d[1].split(',').map((n) => parseFloat(n.trim()));
+      if (nums.length === 16 && nums.every(Number.isFinite)) {
+        const a = nums[0]!;
+        const b = nums[1]!;
+        const m2 = nums[2]!;
+        const c = nums[4]!;
+        const d = nums[5]!;
+        const m6 = nums[6]!;
+        const m8 = nums[8]!;
+        const m9 = nums[9]!;
+        const isPlanar =
+          Math.abs(m2) < 0.01 &&
+          Math.abs(m6) < 0.01 &&
+          Math.abs(m8) < 0.01 &&
+          Math.abs(m9) < 0.01;
+        if (isPlanar) {
+          const dot = Math.abs(a * c + b * d);
+          if (dot <= 0.05) {
+            const angleRad = Math.atan2(b, a);
+            const deg = Number(((angleRad * 180) / Math.PI).toFixed(2));
+            return { rotationDeg: Math.abs(deg) < 0.05 ? 0 : deg };
+          }
+        }
+      }
+    }
     return { rotationDeg: 0, unsupported: trimmed };
   }
 
@@ -482,17 +511,27 @@ export function mapVisualStyles(
   };
 
   // 7. Clipping
+  // Preserve clipping on true overflow:hidden/scroll/auto boxes (including marquees & rounded cards),
+  // while leaving unrounded single-axis `overflow-x: clip; overflow-y: visible` horizontal card carousels
+  // unclipped so designers can inspect & edit every carousel card in Figma!
   const ox = raw.visual.overflowX.toLowerCase();
   const oy = raw.visual.overflowY.toLowerCase();
+  const hasRoundedCorners =
+    cornerRadius.topLeft > 0 ||
+    cornerRadius.topRight > 0 ||
+    cornerRadius.bottomRight > 0 ||
+    cornerRadius.bottomLeft > 0;
+  const isHorizontalCardCarouselClip = ox === 'clip' && oy === 'visible' && !hasRoundedCorners;
   const clipping =
-    ox === 'hidden' ||
-    ox === 'clip' ||
-    ox === 'scroll' ||
-    ox === 'auto' ||
-    oy === 'hidden' ||
-    oy === 'clip' ||
-    oy === 'scroll' ||
-    oy === 'auto';
+    !isHorizontalCardCarouselClip &&
+    (ox === 'hidden' ||
+      ox === 'clip' ||
+      ox === 'scroll' ||
+      ox === 'auto' ||
+      oy === 'hidden' ||
+      oy === 'clip' ||
+      oy === 'scroll' ||
+      oy === 'auto');
 
   const opacity = Number.isFinite(raw.visual.opacity)
     ? Math.max(0, Math.min(1, raw.visual.opacity))

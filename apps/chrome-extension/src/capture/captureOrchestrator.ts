@@ -57,6 +57,7 @@ export async function executeWebsiteCapture(
   const unfilteredImageCache = new Map<string, Uint8Array>();
   const savedState = captureCurrentPageState();
   let restoreAnimations: (() => void) | null = null;
+  let restoreLazyImages: (() => void) | null = null;
 
   machine.transition('PREPARING', 4, 'Preparing page for capture...');
 
@@ -100,14 +101,25 @@ export async function executeWebsiteCapture(
       truncated: false,
     };
 
-    // CRITICAL FIX (Scroll-Reveal Animations): For full-page mode, run the lazy-load & scroll-reveal
-    // sweep BEFORE pausing CSS animations so Framer Motion / AOS / IntersectionObserver sections
-    // actually animate to opacity: 1 before we freeze animations and measure the DOM!
+    // CRITICAL FIX (Heavy Scroll-Reveal & Bidirectional GSAP/AOS/Framer Animations):
+    // Run the full-page lazy-load & scroll-reveal sweep, then lock animations & revealed elements
+    // BEFORE scrolling back to (0, 0) so scroll-back never reverses lower sections to opacity: 0!
     if (options.mode === 'full-page' && multiTargets.length === 0) {
-      pageDims = await prepareFullPageForCapture(options, machine, warnings);
+      const prep = await prepareFullPageForCapture(
+        options,
+        machine,
+        warnings,
+        (revealedElements) => {
+          if (useStableMode && !restoreAnimations) {
+            restoreAnimations = pausePageAnimations(revealedElements);
+          }
+        },
+      );
+      pageDims = { width: prep.width, height: prep.height };
+      restoreLazyImages = prep.restoreLazyImages;
     }
 
-    if (useStableMode) {
+    if (useStableMode && !restoreAnimations) {
       restoreAnimations = pausePageAnimations();
     }
 
@@ -325,6 +337,7 @@ export async function executeWebsiteCapture(
     machine.transition('COMPLETED', 100, 'Capture completed!');
     return designDocument;
   } finally {
+    if (restoreLazyImages) restoreLazyImages();
     if (restoreAnimations) restoreAnimations();
     if (options.mode === 'full-page' && !targetElement && !(targetElements && targetElements.length > 0)) {
       restorePageState(savedState);

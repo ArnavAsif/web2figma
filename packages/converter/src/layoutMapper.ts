@@ -216,6 +216,11 @@ export function mapLayout(raw: RawElementNode, options: CaptureOptions): MappedL
     return baseNone;
   }
 
+  // Never apply Auto Layout to zero-dimension wrapper containers (e.g. <header> wrapping a position:fixed navbar)
+  if (raw.geometry.width < 2 || raw.geometry.height < 2) {
+    return baseNone;
+  }
+
   // Handle CSS Flexbox
   if (display === 'flex' || display === 'inline-flex') {
     const dir = raw.layout.flexDirection.toLowerCase().trim();

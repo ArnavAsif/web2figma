@@ -19,18 +19,99 @@ export type BackgroundAssetFetcher = (
   url: string,
 ) => Promise<{ ok: boolean; base64?: string; mimeType?: string; error?: string }>;
 
+const CANVAS_COLOR_FILTER_FNS = new Set([
+  'grayscale',
+  'brightness',
+  'contrast',
+  'saturate',
+  'sepia',
+  'invert',
+  'hue-rotate',
+]);
+
 /**
  * Extracts canvas-compatible CSS color filters (grayscale, brightness, contrast, saturate, sepia, invert, hue-rotate)
- * while omitting drop-shadow/blur (which Figma represents natively as effects).
+ * using parenthesis-balanced function parsing so nested parentheses inside `drop-shadow(rgba(...))`
+ * NEVER corrupt the resulting Canvas 2D `ctx.filter` string.
  */
 export function extractCanvasImageFilter(rawFilter: string | undefined): string | undefined {
   if (!rawFilter || rawFilter === 'none') return undefined;
-  const cleaned = rawFilter
-    .replace(/drop-shadow\([^)]*(?:\([^)]*\)[^)]*)*\)/gi, '')
-    .replace(/\bblur\([^)]*\)/gi, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-  return cleaned.length > 0 ? cleaned : undefined;
+
+  const kept: string[] = [];
+  let i = 0;
+  const len = rawFilter.length;
+
+  while (i < len) {
+    while (i < len && /\s/.test(rawFilter[i]!)) i += 1;
+    if (i >= len) break;
+
+    const nameStart = i;
+    while (i < len && /[a-zA-Z-]/.test(rawFilter[i]!)) i += 1;
+    const fnName = rawFilter.slice(nameStart, i).toLowerCase();
+
+    if (i >= len || rawFilter[i] !== '(') {
+      while (i < len && !/\s/.test(rawFilter[i]!)) i += 1;
+      continue;
+    }
+
+    const argsStart = i;
+    let depth = 0;
+    while (i < len) {
+      const ch = rawFilter[i];
+      if (ch === '(') depth += 1;
+      else if (ch === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          i += 1;
+          break;
+        }
+      }
+      i += 1;
+    }
+
+    if (depth === 0 && CANVAS_COLOR_FILTER_FNS.has(fnName)) {
+      kept.push(`${fnName}${rawFilter.slice(argsStart, i)}`);
+    }
+  }
+
+  return kept.length > 0 ? kept.join(' ') : undefined;
+}
+
+/**
+ * Detects whether an inline SVG contains embedded raster `<image>` tags.
+ * Figma's `createNodeFromSvg()` silently drops `<image>` tags inside SVGs (such as `<dotlottie-player>`
+ * or Bodymovin animations), so those SVGs must be rasterized at 2x Retina PNG for faithful rendering.
+ */
+export function svgContainsRasterImage(svgMarkup: string | undefined): boolean {
+  if (!svgMarkup) return false;
+  return /<image\b/i.test(svgMarkup);
+}
+
+/**
+ * Detects common lazy-loading placeholder image URLs (WP-Rocket empty SVGs, 1x1 transparent GIFs, about:blank)
+ * so we never mistake a placeholder for the real loaded image or rasterize an empty canvas over `data-lazy-src`.
+ */
+export function isPlaceholderImageUrl(url: string | undefined): boolean {
+  if (!url) return true;
+  const trimmed = url.trim();
+  if (!trimmed) return true;
+  const lower = trimmed.toLowerCase();
+  if (lower === 'about:blank') return true;
+  if (lower.startsWith('data:image/gif;base64,r0lgod')) return true;
+
+  if (lower.startsWith('data:image/svg+xml')) {
+    const parsed = parseDataUri(trimmed);
+    const svgText =
+      parsed?.text ??
+      (parsed ? new TextDecoder('utf-8', { fatal: false }).decode(parsed.bytes) : trimmed);
+    // Empty placeholder SVG (e.g. `<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 1000 760'></svg>`)
+    // contains NO drawable SVG primitives.
+    const hasDrawablePrimitives =
+      /<(?:path|rect|circle|ellipse|polygon|polyline|line|image|text|use|g)\b/i.test(svgText);
+    if (!hasDrawablePrimitives) return true;
+  }
+
+  return false;
 }
 
 /**
@@ -207,6 +288,51 @@ async function transcodeToPngIfNeeded(
 }
 
 /**
+ * Rasterizes an inline SVG (such as a `<dotlottie-player>` SVG with embedded `<image>` tags)
+ * into a crisp 2x Retina transparent PNG clamped to Figma's 4096px limit.
+ */
+async function rasterizeSvgWithImagesToPng(
+  svgMarkup: string,
+  logicalW: number,
+  logicalH: number,
+): Promise<{ bytes: Uint8Array; width: number; height: number } | null> {
+  if (
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof Image === 'undefined'
+  ) {
+    return null;
+  }
+
+  const baseW = Math.max(1, Math.round(logicalW || 400));
+  const baseH = Math.max(1, Math.round(logicalH || 400));
+  const scale = Math.min(2, MAX_FIGMA_IMAGE_DIMENSION / Math.max(baseW, baseH));
+  const targetW = Math.max(1, Math.round(baseW * scale));
+  const targetH = Math.max(1, Math.round(baseH * scale));
+
+  const blob = new Blob([svgMarkup], { type: 'image/svg+xml;charset=utf-8' });
+  const blobUrl = URL.createObjectURL(blob);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('SVG rasterize decode failed'));
+      el.src = blobUrl;
+    });
+    const raster = rasterizeElementToPng(img, targetW, targetH);
+    if (raster) {
+      return { bytes: raster.bytes, width: raster.width, height: raster.height };
+    }
+  } catch {
+    // Fall back gracefully to inline SVG
+  } finally {
+    URL.revokeObjectURL(blobUrl);
+  }
+  return null;
+}
+
+/**
  * Serializes an inline <svg> element while preserving resolved dimensions and currentColor.
  */
 export function extractInlineSvg(
@@ -289,46 +415,41 @@ function pickFirstSrcsetUrl(srcset: string | null | undefined): string {
  *   4. Lazy-load attributes: data-src, data-lazy-src, data-original, data-url, data-srcset, srcset
  */
 export function resolveBestImageSource(imgEl: HTMLImageElement): string {
-  const isPlaceholderDataUrl = (u: string) =>
-    u.startsWith('data:image/gif;base64,R0lGOD') ||
-    u.startsWith('data:image/svg+xml,%3Csvg') ||
-    u === 'about:blank';
-
   const current = (imgEl.currentSrc || '').trim();
-  if (current && !isPlaceholderDataUrl(current)) {
+  if (current && !isPlaceholderImageUrl(current)) {
     return current;
   }
 
   const attrSrc = (imgEl.getAttribute('src') || '').trim();
-  if (attrSrc && !isPlaceholderDataUrl(attrSrc)) {
+  if (attrSrc && !isPlaceholderImageUrl(attrSrc)) {
     return attrSrc;
   }
 
-  // Check lazy-load attributes before falling back to a 1x1 gif placeholder
+  // Check lazy-load attributes before falling back to a 1x1 gif or empty SVG placeholder
   const lazyAttrs = ['data-src', 'data-lazy-src', 'data-original', 'data-url', 'data-image'];
   for (const attr of lazyAttrs) {
     const val = (imgEl.getAttribute(attr) || '').trim();
-    if (val) return val;
+    if (val && !isPlaceholderImageUrl(val)) return val;
   }
 
   const dataSrcset = pickFirstSrcsetUrl(
     imgEl.getAttribute('data-srcset') || imgEl.getAttribute('data-lazy-srcset'),
   );
-  if (dataSrcset) return dataSrcset;
+  if (dataSrcset && !isPlaceholderImageUrl(dataSrcset)) return dataSrcset;
 
   // Inspect parent <picture><source> elements
   const parent = imgEl.parentElement;
   if (parent && parent.tagName.toLowerCase() === 'picture') {
     for (const source of Array.from(parent.querySelectorAll('source'))) {
       const candidate = pickFirstSrcsetUrl(
-        source.getAttribute('srcset') || source.getAttribute('data-srcset'),
+        source.getAttribute('srcset') || source.getAttribute('data-srcset') || source.getAttribute('data-lazy-srcset'),
       );
-      if (candidate) return candidate;
+      if (candidate && !isPlaceholderImageUrl(candidate)) return candidate;
     }
   }
 
   const srcset = pickFirstSrcsetUrl(imgEl.getAttribute('srcset'));
-  if (srcset) return srcset;
+  if (srcset && !isPlaceholderImageUrl(srcset)) return srcset;
 
   return current || attrSrc;
 }
@@ -385,8 +506,27 @@ export function extractImageElement(
     };
   }
 
-  // If image is loaded and same-origin/CORS-clean, try immediate canvas PNG capture (bakes grayscale/brightness & handles WebP/AVIF/blob!)
+  // Verify whether Chrome has ACTUALLY loaded `absoluteUrl` into `imgEl` (and NOT an empty
+  // lazy-load placeholder like WP-Rocket's `data:image/svg+xml,<svg viewBox=...></svg>`!).
+  // Never rasterize an empty placeholder canvas over a real `data-lazy-src` / `data-src` URL!
+  const loadedCurrentSrc = (imgEl.currentSrc || '').trim();
+  let resolvedCurrentSrc = loadedCurrentSrc;
+  if (loadedCurrentSrc && !loadedCurrentSrc.startsWith('data:') && !loadedCurrentSrc.startsWith('blob:')) {
+    try {
+      resolvedCurrentSrc = new URL(loadedCurrentSrc, document.baseURI).href;
+    } catch {
+      resolvedCurrentSrc = loadedCurrentSrc;
+    }
+  }
+  const browserLoadedTarget =
+    Boolean(resolvedCurrentSrc) &&
+    !isPlaceholderImageUrl(resolvedCurrentSrc) &&
+    resolvedCurrentSrc === absoluteUrl;
+
+  // If image is loaded with the REAL target URL and same-origin/CORS-clean, try immediate canvas PNG capture
+  // (bakes grayscale/brightness & handles WebP/AVIF/blob cleanly!)
   if (
+    browserLoadedTarget &&
     asset.status === 'remote-fallback' &&
     asset.mimeType !== 'image/svg+xml' &&
     imgEl.complete &&
@@ -588,6 +728,27 @@ export async function resolvePendingAssets(
   onProgress?: (resolved: number, total: number) => void,
   unfilteredCache?: Map<string, Uint8Array>,
 ): Promise<void> {
+  // First, rasterize any inline <svg> containing embedded <image> tags (e.g. <dotlottie-player> / Bodymovin)
+  // because Figma's `createNodeFromSvg()` silently strips <image> elements inside SVGs!
+  const hybridSvgs = registry
+    .list()
+    .filter((rec) => rec.status === 'inline-svg' && svgContainsRasterImage(rec.svgMarkup));
+
+  for (const svgRec of hybridSvgs) {
+    if (signal.aborted || !svgRec.svgMarkup) break;
+    const raster = await rasterizeSvgWithImagesToPng(
+      svgRec.svgMarkup,
+      svgRec.width ?? 400,
+      svgRec.height ?? 400,
+    );
+    if (raster) {
+      registry.attachEmbeddedData(svgRec.id, raster.bytes, 'image/png', {
+        width: raster.width,
+        height: raster.height,
+      });
+    }
+  }
+
   const pending = registry
     .list()
     .filter((rec) => rec.status === 'remote-fallback' && Boolean(rec.originalUrl));

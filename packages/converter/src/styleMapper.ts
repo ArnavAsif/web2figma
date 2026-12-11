@@ -25,6 +25,9 @@ export interface MappedStyles {
   clipping: boolean;
   opacity: number;
   rotation: number;
+  /** True pre-transform local box size when CSS rotation/skew inflated getBoundingClientRect()'s AABB */
+  localWidth?: number;
+  localHeight?: number;
   blendMode: FigmaBlendMode;
   unsupportedCss: Record<string, string>;
 }
@@ -97,11 +100,18 @@ export function mapBlendMode(rawBlendMode: string | undefined): FigmaBlendMode {
 }
 
 /**
- * Decomposes a CSS 2D transform `matrix(a, b, c, d, tx, ty)` into a clockwise rotation angle in degrees.
- * Flags 3D transforms or non-uniform skews as unsupported CSS for transparent reporting.
+ * Decomposes a CSS 2D transform `matrix(a, b, c, d, tx, ty)` into a clockwise rotation angle in degrees
+ * plus true pre-transform local dimensions when rotation or thin-strip skew inflates getBoundingClientRect()'s AABB.
+ * Flags 3D transforms or general non-strip skews as unsupported CSS for transparent reporting.
  */
-export function extractTransformRotation(transform: string | undefined): {
+export function extractTransformRotation(
+  transform: string | undefined,
+  offsetWidth?: number,
+  offsetHeight?: number,
+): {
   rotationDeg: number;
+  localWidth?: number;
+  localHeight?: number;
   unsupported?: string;
 } {
   if (!transform || transform === 'none') {
@@ -118,13 +128,62 @@ export function extractTransformRotation(transform: string | undefined): {
     const nums = m2d[1].split(',').map((n) => parseFloat(n.trim()));
     if (nums.length === 6 && nums.every(Number.isFinite)) {
       const [a, b, c, d] = nums as [number, number, number, number, number, number];
-      const angleRad = Math.atan2(b, a);
-      const deg = Number(((angleRad * 180) / Math.PI).toFixed(2));
-      // Check for skew (columns not orthogonal: dot product != 0)
       const dot = Math.abs(a * c + b * d);
       const isSkewed = dot > 0.05;
+      const hasDims =
+        typeof offsetWidth === 'number' &&
+        typeof offsetHeight === 'number' &&
+        offsetWidth > 0 &&
+        offsetHeight > 0;
+
+      // Exact geometric equivalence for thin 1D strips under CSS skewX/skewY (e.g. `w-[2px] h-full skewX(-10deg)`):
+      // Without this, getBoundingClientRect() inflates a 2px-wide skewed hairline into a 227px-wide translucent band!
+      if (isSkewed && hasDims) {
+        const isVerticalThinStrip =
+          offsetWidth <= 16 && offsetHeight > offsetWidth * 4 && Math.abs(b) < 0.01 && Math.abs(c) > 0.01;
+        if (isVerticalThinStrip) {
+          const thetaRad = Math.atan2(-c, d);
+          const deg = Number(((thetaRad * 180) / Math.PI).toFixed(2));
+          const len = offsetHeight * Math.hypot(c, d);
+          const thickness = Math.max(0.5, (offsetWidth * Math.abs(a * d)) / Math.hypot(c, d));
+          return {
+            rotationDeg: Math.abs(deg) < 0.05 ? 0 : deg,
+            localWidth: Number(thickness.toFixed(2)),
+            localHeight: Number(len.toFixed(2)),
+          };
+        }
+
+        const isHorizontalThinStrip =
+          offsetHeight <= 16 && offsetWidth > offsetHeight * 4 && Math.abs(c) < 0.01 && Math.abs(b) > 0.01;
+        if (isHorizontalThinStrip) {
+          const thetaRad = Math.atan2(b, a);
+          const deg = Number(((thetaRad * 180) / Math.PI).toFixed(2));
+          const len = offsetWidth * Math.hypot(a, b);
+          const thickness = Math.max(0.5, (offsetHeight * Math.abs(a * d)) / Math.hypot(a, b));
+          return {
+            rotationDeg: Math.abs(deg) < 0.05 ? 0 : deg,
+            localWidth: Number(len.toFixed(2)),
+            localHeight: Number(thickness.toFixed(2)),
+          };
+        }
+      }
+
+      const angleRad = Math.atan2(b, a);
+      const deg = Number(((angleRad * 180) / Math.PI).toFixed(2));
+      const cleanDeg = Math.abs(deg) < 0.05 ? 0 : deg;
+      const localWidth =
+        !isSkewed && cleanDeg !== 0 && hasDims
+          ? Number((offsetWidth * Math.hypot(a, b)).toFixed(2))
+          : undefined;
+      const localHeight =
+        !isSkewed && cleanDeg !== 0 && hasDims
+          ? Number((offsetHeight * Math.hypot(c, d)).toFixed(2))
+          : undefined;
+
       return {
-        rotationDeg: Math.abs(deg) < 0.05 ? 0 : deg,
+        rotationDeg: cleanDeg,
+        ...(localWidth !== undefined ? { localWidth } : {}),
+        ...(localHeight !== undefined ? { localHeight } : {}),
         ...(isSkewed ? { unsupported: trimmed } : {}),
       };
     }
@@ -401,14 +460,20 @@ export function mapVisualStyles(
     });
   }
 
-  // 5. Transform rotation decomposition
-  const transformInfo = extractTransformRotation(raw.geometry.transform);
+  // 5. Transform rotation & pre-transform local box decomposition
+  const transformInfo = extractTransformRotation(
+    raw.geometry.transform,
+    raw.geometry.offsetWidth,
+    raw.geometry.offsetHeight,
+  );
   if (transformInfo.unsupported) {
     unsupportedCss.transform = transformInfo.unsupported;
   }
 
   // 6. Corner radius clamped safely to element dimensions
-  const maxR = Math.max(0, Math.min(raw.geometry.width, raw.geometry.height) / 2);
+  const refW = transformInfo.localWidth ?? raw.geometry.width;
+  const refH = transformInfo.localHeight ?? raw.geometry.height;
+  const maxR = Math.max(0, Math.min(refW, refH) / 2);
   const cornerRadius: CornerRadius = {
     topLeft: Math.min(maxR, Math.max(0, raw.visual.borderRadius.topLeft || 0)),
     topRight: Math.min(maxR, Math.max(0, raw.visual.borderRadius.topRight || 0)),
@@ -442,6 +507,8 @@ export function mapVisualStyles(
     clipping,
     opacity,
     rotation: transformInfo.rotationDeg,
+    ...(transformInfo.localWidth !== undefined ? { localWidth: transformInfo.localWidth } : {}),
+    ...(transformInfo.localHeight !== undefined ? { localHeight: transformInfo.localHeight } : {}),
     blendMode: mapBlendMode(raw.visual.mixBlendMode),
     unsupportedCss,
   };

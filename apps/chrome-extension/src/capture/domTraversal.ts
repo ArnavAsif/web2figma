@@ -147,6 +147,7 @@ function createPseudoNode(
   pseudo: 'before' | 'after',
   parentId: string,
   parentRect: DOMRect,
+  parentStyle: CSSStyleDeclaration,
   styleCache: ComputedStyleCache,
   scrollX: number,
   scrollY: number,
@@ -168,12 +169,57 @@ function createPseudoNode(
   if (!contentText.trim() && !hasVisibleBg && !hasBgImg) return null;
   if (!contentText.trim() && width < 1 && height < 1) return null;
 
-  const pseudoRect = new DOMRect(
-    parentRect.left + px(pStyle.left),
-    parentRect.top + px(pStyle.top),
-    width || Math.max(8, contentText.length * (px(pStyle.fontSize) * 0.6)),
-    height || Math.max(8, px(pStyle.fontSize) * 1.2),
-  );
+  const resolvedW = width || Math.max(8, contentText.length * (px(pStyle.fontSize) * 0.6));
+  const resolvedH = height || Math.max(8, px(pStyle.fontSize) * 1.2);
+  const pPos = (pStyle.position || 'static').toLowerCase();
+
+  let leftCoord = parentRect.left;
+  let topCoord = parentRect.top;
+
+  if (pPos === 'absolute' || pPos === 'fixed') {
+    const leftRaw = pStyle.left;
+    const rightRaw = pStyle.right;
+    const topRaw = pStyle.top;
+    const bottomRaw = pStyle.bottom;
+    if (leftRaw && leftRaw !== 'auto') {
+      leftCoord = parentRect.left + px(leftRaw);
+    } else if (rightRaw && rightRaw !== 'auto') {
+      leftCoord = parentRect.right - px(rightRaw) - resolvedW;
+    } else if (pseudo === 'after') {
+      leftCoord = parentRect.right - px(parentStyle.paddingRight) - px(parentStyle.borderRightWidth) - resolvedW;
+    }
+    if (topRaw && topRaw !== 'auto') {
+      topCoord = parentRect.top + px(topRaw);
+    } else if (bottomRaw && bottomRaw !== 'auto') {
+      topCoord = parentRect.bottom - px(bottomRaw) - resolvedH;
+    } else {
+      topCoord = parentRect.top + (parentRect.height - resolvedH) / 2;
+    }
+  } else {
+    // In-flow pseudo-element (e.g. ::after arrow icon inside display:flex / inline-flex button)
+    const padL = px(parentStyle.paddingLeft) + px(parentStyle.borderLeftWidth);
+    const padR = px(parentStyle.paddingRight) + px(parentStyle.borderRightWidth);
+    const padT = px(parentStyle.paddingTop) + px(parentStyle.borderTopWidth);
+    const padB = px(parentStyle.paddingBottom) + px(parentStyle.borderBottomWidth);
+    const parentAlign = (parentStyle.alignItems || '').toLowerCase();
+    const isVertCentered =
+      parentAlign === 'center' ||
+      parentStyle.display.includes('inline') ||
+      parentStyle.display.includes('flex');
+
+    if (pseudo === 'after') {
+      leftCoord = Math.max(parentRect.left + padL, parentRect.right - padR - resolvedW);
+    } else {
+      leftCoord = parentRect.left + padL;
+    }
+    if (isVertCentered) {
+      topCoord = parentRect.top + (parentRect.height - resolvedH) / 2;
+    } else {
+      topCoord = parentRect.top + padT + Math.max(0, (parentRect.height - padT - padB - resolvedH) / 2);
+    }
+  }
+
+  const pseudoRect = new DOMRect(leftCoord, topCoord, resolvedW, resolvedH);
 
   let backgroundAssetId: string | undefined;
   if (options.includeBackgroundImages && hasBgImg) {
@@ -366,6 +412,7 @@ export async function traverseDomTree(
         'before',
         id,
         rect,
+        style,
         styleCache,
         scrollX,
         scrollY,
@@ -457,6 +504,7 @@ export async function traverseDomTree(
         'after',
         id,
         rect,
+        style,
         styleCache,
         scrollX,
         scrollY,

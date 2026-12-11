@@ -122,6 +122,12 @@ export function extractGeometry(
     isStackingContext,
     transform: style.transform || 'none',
     ...(style.transformOrigin ? { transformOrigin: style.transformOrigin } : {}),
+    ...(el && 'offsetWidth' in el && typeof (el as HTMLElement).offsetWidth === 'number'
+      ? {
+          offsetWidth: (el as HTMLElement).offsetWidth,
+          offsetHeight: (el as HTMLElement).offsetHeight,
+        }
+      : {}),
     ...(el
       ? {
           scrollWidth: el.scrollWidth,

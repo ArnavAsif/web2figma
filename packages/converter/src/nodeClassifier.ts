@@ -130,12 +130,12 @@ export function classifyNodeType(raw: RawElementNode, styles: MappedStyles): Des
     return 'TEXT';
   }
 
-  // Empty decorative circular element -> ELLIPSE
+  // Empty decorative circular/rectangular element (including ::before / ::after icons on <a>/<button>) -> ELLIPSE or RECTANGLE
   if (
     raw.children.length === 0 &&
     (!raw.text || raw.text.trim().length === 0) &&
     hasVisualContainerBox(styles) &&
-    !(tag in LANDMARK_NAMES)
+    (Boolean(raw.isPseudo) || !(tag in LANDMARK_NAMES))
   ) {
     const w = raw.geometry.width;
     const h = raw.geometry.height;

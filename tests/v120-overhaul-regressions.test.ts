@@ -2,18 +2,31 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { AssetRegistry, exportDesignToZip, importDesignFromZip } from '@web2figma/asset-manager';
-import { parseCssColor } from '@web2figma/converter';
+import {
+  AssetRegistry,
+  exportDesignToZip,
+  importDesignFromZip,
+  parseDataUri,
+} from '@web2figma/asset-manager';
+import {
+  convertCaptureToDesign,
+  extractTransformRotation,
+  parseCssColor,
+} from '@web2figma/converter';
 import {
   DEFAULT_CAPTURE_OPTIONS,
   validateWeb2FigmaDocument,
   type DesignNode,
+  type RawCaptureDocument,
 } from '@web2figma/shared-schema';
 import {
   extractCanvasImageFilter,
+  extractImageElement,
+  isPlaceholderImageUrl,
   readImageDimensionsFromBytes,
   resolveBestImageSource,
   resolvePendingAssets,
+  svgContainsRasterImage,
   unwrapProxiedImageUrl,
 } from '../apps/chrome-extension/src/assets/mediaExtractor.js';
 import { executeWebsiteCapture } from '../apps/chrome-extension/src/capture/captureOrchestrator.js';
@@ -581,5 +594,268 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
     await resolvePendingAssets(reg, [], new AbortController().signal, undefined, undefined, cache);
     expect(reg.get(smallAnt.id)?.status).toBe('embedded');
     expect(reg.get(smallAnt.id)?.lifecycleStatus).toBe('EXTRACTED');
+  });
+
+  it('[Payoneer + BrightAnts real-site fidelity] parses ;charset=UTF-8 SVG data URIs, preserves ::after arrow vectors, guards WP-Rocket placeholders, rasterizes hybrid <svg><image>, parses nested drop-shadow filters, and restores skewed thin hairlines', async () => {
+    // 1. RFC 2397 data URI with ;charset=UTF-8 (Payoneer "Get Started ->" ::after icon)
+    const arrowDataUri =
+      "data:image/svg+xml;charset=UTF-8,%3csvg xmlns='http://www.w3.org/2000/svg' width='13' height='11' viewBox='0 0 13 11'%3e%3cpath d='M1 5.5H12' stroke='white'/%3e%3c/svg%3e";
+    const parsedArrow = parseDataUri(arrowDataUri);
+    expect(parsedArrow).not.toBeNull();
+    expect(parsedArrow?.mimeType).toBe('image/svg+xml');
+    expect(parsedArrow?.text).toContain('<path');
+
+    const reg = new AssetRegistry();
+    const arrowAsset = reg.registerImageUrl(arrowDataUri, 'background');
+    expect(arrowAsset.status).toBe('inline-svg');
+    expect(arrowAsset.svgMarkup).toContain('<path');
+
+    // 2. WP-Rocket empty SVG placeholder detection & canvas rasterization guard (Payoneer Sarah Louise portrait)
+    const wpRocketPlaceholder =
+      "data:image/svg+xml,%3Csvg%20xmlns='http://www.w3.org/2000/svg'%20viewBox='0%200%201000%20760'%3E%3C/svg%3E";
+    expect(isPlaceholderImageUrl(wpRocketPlaceholder)).toBe(true);
+    expect(isPlaceholderImageUrl(arrowDataUri)).toBe(false);
+
+    document.body.innerHTML = `<img id="wp-lazy-portrait" width="1000" height="760" src="${wpRocketPlaceholder}" data-lazy-src="https://pages.payoneer.com/wp-content/uploads/sarah-louise-testimonial.jpg.webp" />`;
+    const lazyImg = document.getElementById('wp-lazy-portrait') as HTMLImageElement;
+    Object.defineProperty(lazyImg, 'currentSrc', { configurable: true, value: wpRocketPlaceholder });
+    Object.defineProperty(lazyImg, 'complete', { configurable: true, value: true });
+    Object.defineProperty(lazyImg, 'naturalWidth', { configurable: true, value: 1000 });
+    Object.defineProperty(lazyImg, 'naturalHeight', { configurable: true, value: 760 });
+
+    const lazyMedia = extractImageElement(lazyImg, window.getComputedStyle(lazyImg), reg, [], 'n-lazy');
+    expect(lazyMedia.src).toBe('https://pages.payoneer.com/wp-content/uploads/sarah-louise-testimonial.jpg.webp');
+    // MUST stay 'remote-fallback' so resolvePendingAssets fetches the real .webp instead of embedding the empty SVG!
+    expect(reg.get(lazyMedia.assetId!)?.status).toBe('remote-fallback');
+
+    // 3. Hybrid <svg> with embedded <image> (Payoneer <dotlottie-player> "Earn more, grow more")
+    const lottieSvg = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 588 555"><g><image href="data:image/png;base64,iVBORw0KGgo=" width="588" height="555"/></g></svg>`;
+    expect(svgContainsRasterImage(lottieSvg)).toBe(true);
+    expect(svgContainsRasterImage(arrowAsset.svgMarkup)).toBe(false);
+
+    const lottieAsset = reg.registerInlineSvg(lottieSvg, { width: 588, height: 555 });
+    const fakePng = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13]);
+    reg.attachEmbeddedData(lottieAsset.id, fakePng, 'image/png', { width: 1176, height: 1110 });
+    expect(reg.get(lottieAsset.id)?.status).toBe('embedded');
+    expect(reg.get(lottieAsset.id)?.svgMarkup).toBeUndefined();
+
+    // 4. Parenthesis-balanced CSS filter extraction (BrightAnts ant #7 with nested drop-shadow(rgba(...)))
+    expect(
+      extractCanvasImageFilter(
+        'grayscale(1) contrast(1.06) brightness(1.06) drop-shadow(rgba(0, 0, 0, 0.55) 0px 14px 18px)',
+      ),
+    ).toBe('grayscale(1) contrast(1.06) brightness(1.06)');
+
+    // 5. Thin skewed strip local geometry (BrightAnts w-[2px] h-full skewX(-10deg) hairline)
+    const skewInfo = extractTransformRotation('matrix(1, 0, -0.176327, 1, 0, 0)', 2, 1274);
+    expect(skewInfo.rotationDeg).toBeCloseTo(10, 1);
+    expect(skewInfo.localWidth).toBeCloseTo(1.97, 1);
+    expect(skewInfo.localHeight).toBeCloseTo(1293.65, 0);
+    expect(skewInfo.unsupported).toBeUndefined();
+
+    // 6. End-to-end converter check: <a class="btn"> with ::after SVG arrow + rasterized Lottie SVG + skewed hairline
+    const baseGeom = {
+      x: 0,
+      y: 0,
+      width: 1440,
+      height: 900,
+      top: 0,
+      right: 1440,
+      bottom: 900,
+      left: 0,
+      margin: { top: 0, right: 0, bottom: 0, left: 0 },
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      boxSizing: 'border-box',
+      position: 'relative',
+      zIndex: 'auto',
+      transform: 'none',
+    };
+    const baseTypo = {
+      fontFamily: 'Inter, sans-serif',
+      fontSize: 16,
+      fontWeight: '600',
+      fontStyle: 'normal',
+      lineHeight: '20px',
+      letterSpacing: 'normal',
+      textAlign: 'left',
+      textTransform: 'none',
+      textDecoration: 'none',
+      color: 'rgb(255, 255, 255)',
+      whiteSpace: 'nowrap',
+      wordBreak: 'normal',
+    };
+    const noBorder = { width: 0, style: 'none', color: 'transparent' };
+    const baseVisual = {
+      backgroundColor: 'rgba(0, 0, 0, 0)',
+      backgroundImage: 'none',
+      backgroundSize: 'auto',
+      backgroundPosition: '0% 0%',
+      backgroundRepeat: 'no-repeat',
+      opacity: 1,
+      borderTop: noBorder,
+      borderRight: noBorder,
+      borderBottom: noBorder,
+      borderLeft: noBorder,
+      borderRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+      boxShadow: 'none',
+      outline: 'none',
+      overflowX: 'visible',
+      overflowY: 'visible',
+      visibility: 'visible',
+    };
+    const baseLayout = {
+      display: 'block',
+      flexDirection: 'row',
+      flexWrap: 'nowrap',
+      justifyContent: 'normal',
+      alignItems: 'normal',
+      alignSelf: 'auto',
+      flexGrow: 0,
+      flexShrink: 1,
+      rowGap: 0,
+      columnGap: 0,
+      gridTemplateColumns: 'none',
+      gridTemplateRows: 'none',
+      gridAutoFlow: 'row',
+    };
+
+    const rawDoc: RawCaptureDocument = {
+      captureVersion: '1.1.0',
+      capturedAt: new Date().toISOString(),
+      url: 'https://example.com',
+      domain: 'example.com',
+      title: 'Real Site Regressions',
+      mode: 'full-page',
+      viewport: { preset: 'desktop', width: 1440, height: 900, devicePixelRatio: 1, simulated: false },
+      pageDimensions: { width: 1440, height: 900, originX: 0, originY: 0 },
+      options: DEFAULT_CAPTURE_OPTIONS,
+      stats: {
+        totalElements: 4,
+        textNodes: 1,
+        imageNodes: 0,
+        svgNodes: 1,
+        unsupportedElements: 0,
+        missingAssets: 0,
+        embeddedAssets: 2,
+        durationMs: 10,
+        truncated: false,
+      },
+      fontsDetected: ['Inter'],
+      warnings: [],
+      assets: reg.toRecordMap(),
+      root: {
+        id: 'root',
+        tag: 'body',
+        classNames: [],
+        geometry: baseGeom,
+        typography: baseTypo,
+        visual: baseVisual,
+        layout: baseLayout,
+        children: [
+          {
+            id: 'btn-get-started',
+            tag: 'a',
+            elementId: 'btn-get-started',
+            classNames: ['btn', 'btn-arrow'],
+            text: 'Get Started',
+            geometry: {
+              ...baseGeom,
+              x: 100,
+              y: 20,
+              width: 150,
+              height: 44,
+              padding: { top: 10, right: 20, bottom: 10, left: 20 },
+            },
+            typography: baseTypo,
+            visual: { ...baseVisual, backgroundColor: 'rgb(88, 80, 236)' },
+            layout: {
+              ...baseLayout,
+              display: 'inline-flex',
+              alignItems: 'center',
+              justifyContent: 'center',
+              columnGap: 10,
+            },
+            children: [
+              {
+                id: 'btn-get-started-after',
+                tag: 'a',
+                classNames: [],
+                isPseudo: 'after',
+                geometry: { ...baseGeom, x: 214, y: 36, width: 16, height: 12 },
+                typography: baseTypo,
+                visual: { ...baseVisual, backgroundImage: `url("${arrowDataUri}")` },
+                layout: baseLayout,
+                backgroundAssetId: arrowAsset.id,
+                children: [],
+              },
+            ],
+          },
+          {
+            id: 'lottie-hero',
+            tag: 'svg',
+            elementId: 'lottie-hero',
+            classNames: [],
+            geometry: { ...baseGeom, x: 600, y: 100, width: 588, height: 555 },
+            typography: baseTypo,
+            visual: baseVisual,
+            layout: baseLayout,
+            media: {
+              kind: 'svg',
+              svgMarkup: lottieSvg,
+              naturalWidth: 588,
+              naturalHeight: 555,
+              assetId: lottieAsset.id,
+            },
+            children: [],
+          },
+          {
+            id: 'skew-hairline',
+            tag: 'div',
+            elementId: 'skew-hairline',
+            classNames: ['w-[2px]', 'h-full'],
+            geometry: {
+              ...baseGeom,
+              x: 533.15,
+              y: 0,
+              width: 226.69,
+              height: 1274.28,
+              offsetWidth: 2,
+              offsetHeight: 1274,
+              position: 'absolute',
+              transform: 'matrix(1, 0, -0.176327, 1, 0, 0)',
+            },
+            typography: baseTypo,
+            visual: {
+              ...baseVisual,
+              backgroundImage: 'linear-gradient(rgb(26, 86, 200), rgb(232, 35, 26))',
+              opacity: 0.06,
+            },
+            layout: baseLayout,
+            children: [],
+          },
+        ],
+      },
+    };
+
+    const design = convertCaptureToDesign(rawDoc);
+
+    // Get Started button has [TEXT "Get Started", VECTOR arrow] in exact order!
+    const getStarted = findNode(design.root, (n) => n.metadata?.sourceId === 'btn-get-started');
+    expect(getStarted?.children).toHaveLength(2);
+    expect(getStarted?.children[0]?.type).toBe('TEXT');
+    expect(getStarted?.children[0]?.text).toBe('Get Started');
+    expect(getStarted?.children[1]?.type).toBe('VECTOR');
+    expect(getStarted?.children[1]?.svgMarkup).toContain('<path');
+
+    // Rasterized Lottie <svg><image> converted to IMAGE node with embedded PNG asset!
+    const lottieNode = findNode(design.root, (n) => n.metadata?.sourceId === 'lottie-hero');
+    expect(lottieNode?.type).toBe('IMAGE');
+    expect(lottieNode?.imageAssetId).toBe(lottieAsset.id);
+
+    // Skewed 2px hairline stays ~1.97px wide with +10° rotation (NOT a 226px-wide vertical stripe!)
+    const hairlineNode = findNode(design.root, (n) => n.metadata?.sourceId === 'skew-hairline');
+    expect(hairlineNode?.type).toBe('RECTANGLE');
+    expect(hairlineNode?.width).toBeLessThan(3);
+    expect(hairlineNode?.rotation).toBeCloseTo(10, 1);
   });
 });

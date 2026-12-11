@@ -244,6 +244,7 @@ export class AssetRegistry {
       const ext = getExtensionFromMime(mimeType);
       record.mimeType = mimeType;
       record.dataUri = createDataUri(mimeType, bytes);
+      record.svgMarkup = undefined;
       record.zipPath = `assets/${record.id}.${ext}`;
       record.byteLength = bytes.byteLength;
       record.status = 'embedded';

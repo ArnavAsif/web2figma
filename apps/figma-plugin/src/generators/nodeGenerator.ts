@@ -311,8 +311,31 @@ function createVectorNode(node: DesignNode, ctx: GenerationContext): SceneNode {
   return createMissingPlaceholder(node, 'Unsupported SVG fallback', scale);
 }
 
-function createRectangleNode(node: DesignNode, ctx: GenerationContext): RectangleNode {
+function createRectangleNode(node: DesignNode, ctx: GenerationContext): SceneNode {
   const scale = ctx.options.scale;
+
+  // Safety net: if a rectangle/pseudo-element's background IMAGE fill references an inline SVG asset
+  // (e.g. CSS `background-image: url("data:image/svg+xml;charset=UTF-8,...")`), render crisp vectors!
+  for (const fill of node.fills) {
+    if (fill.type === 'IMAGE' && fill.imageAssetId) {
+      const svgFallback = ctx.imageStore.getSvgMarkup(fill.imageAssetId);
+      if (svgFallback) {
+        try {
+          const svgFrame = figma.createNodeFromSvg(svgFallback);
+          svgFrame.name = node.name || 'Vector';
+          svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
+          svgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+          applyEffects(svgFrame, node.effects, scale);
+          applyBlendMode(svgFrame, node.blendMode);
+          applyRotation(svgFrame, node.rotation);
+          return svgFrame;
+        } catch {
+          // Fall through to standard rectangle
+        }
+      }
+    }
+  }
+
   const rect = figma.createRectangle();
   rect.name = node.name || 'Rectangle';
   rect.resize(clampDim(node.width * scale), clampDim(node.height * scale));

@@ -86,8 +86,32 @@ function convertRawNode(
     ? raw.elementId || 'Captured Page'
     : buildLayerName(raw, nodeType);
 
-  const relX = isRoot ? 0 : round2(raw.geometry.x - parentAbsX);
-  const relY = isRoot ? 0 : round2(raw.geometry.y - parentAbsY);
+  let finalWidth = width;
+  let finalHeight = height;
+  let relX = isRoot ? 0 : round2(raw.geometry.x - parentAbsX);
+  let relY = isRoot ? 0 : round2(raw.geometry.y - parentAbsY);
+
+  // When CSS rotation or thin-strip skew inflated getBoundingClientRect()'s AABB on a leaf node
+  // (e.g. a 2px-wide `skewX(-10deg)` hairline whose AABB exploded to 227px wide), restore its
+  // exact pre-transform local (width, height) and compute the Figma rotated top-left from AABB center!
+  if (
+    !isRoot &&
+    raw.children.length === 0 &&
+    styles.rotation !== 0 &&
+    styles.localWidth !== undefined &&
+    styles.localHeight !== undefined &&
+    (Math.abs(width - styles.localWidth) > 1 || Math.abs(height - styles.localHeight) > 1)
+  ) {
+    const cx = relX + width / 2;
+    const cy = relY + height / 2;
+    finalWidth = round2(styles.localWidth);
+    finalHeight = round2(styles.localHeight);
+    const rad = (styles.rotation * Math.PI) / 180;
+    const cos = Math.cos(rad);
+    const sin = Math.sin(rad);
+    relX = round2(cx - (finalWidth / 2) * cos + (finalHeight / 2) * sin);
+    relY = round2(cy - (finalWidth / 2) * sin - (finalHeight / 2) * cos);
+  }
 
   const posMode = mapPositionMode(raw.geometry.position);
   const zIndex = parseOptionalZIndex(raw.geometry.zIndex);
@@ -175,8 +199,8 @@ function convertRawNode(
       name,
       x: relX,
       y: relY,
-      width: Math.max(1, width),
-      height: Math.max(1, height),
+      width: Math.max(1, finalWidth),
+      height: Math.max(1, finalHeight),
       ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
       ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
       reconstructionStrategy: strategy,
@@ -235,8 +259,8 @@ function convertRawNode(
         name: name.replace(/^Image · /, 'Vector · '),
         x: relX,
         y: relY,
-        width: Math.max(1, width),
-        height: Math.max(1, height),
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
         ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
         ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
         reconstructionStrategy: strategy,
@@ -288,8 +312,8 @@ function convertRawNode(
       name,
       x: relX,
       y: relY,
-      width: Math.max(1, width),
-      height: Math.max(1, height),
+      width: Math.max(1, finalWidth),
+      height: Math.max(1, finalHeight),
       ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
       ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
       reconstructionStrategy: raw.media?.kind === 'canvas' ? 'RASTER_FALLBACK' : strategy,
@@ -324,6 +348,67 @@ function convertRawNode(
 
   // VECTOR (SVG) node
   if (nodeType === 'VECTOR') {
+    const svgAssetId = raw.media?.assetId;
+    const resolvedSvgAsset = svgAssetId ? rawAssets[svgAssetId] : undefined;
+
+    // If an inline <svg> contained embedded raster <image> tags (e.g. <dotlottie-player> / Bodymovin)
+    // and was rasterized to a 2x transparent PNG during asset resolution, emit it as an IMAGE node so
+    // Figma renders every embedded photo & mask faithfully instead of dropping <image> tags!
+    if (
+      resolvedSvgAsset &&
+      resolvedSvgAsset.status === 'embedded' &&
+      resolvedSvgAsset.mimeType !== 'image/svg+xml'
+    ) {
+      const fills: Paint[] = [
+        ...styles.fills,
+        {
+          type: 'IMAGE',
+          imageAssetId: resolvedSvgAsset.id,
+          scaleMode: 'FIT',
+          ...(resolvedSvgAsset.width ? { naturalWidth: resolvedSvgAsset.width } : {}),
+          ...(resolvedSvgAsset.height ? { naturalHeight: resolvedSvgAsset.height } : {}),
+          visible: true,
+        },
+      ];
+      return {
+        id: raw.id,
+        type: 'IMAGE',
+        name,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: 'RASTER_FALLBACK',
+        fills,
+        strokes: styles.strokes,
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: styles.cornerRadius,
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        imageAssetId: resolvedSvgAsset.id,
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+          ...(Object.keys(styles.unsupportedCss).length > 0
+            ? { unsupportedCss: styles.unsupportedCss }
+            : {}),
+        },
+      };
+    }
+
     const cleanSvg = raw.media?.svgMarkup ? sanitizeSvgMarkup(raw.media.svgMarkup) : undefined;
     return {
       id: raw.id,
@@ -331,8 +416,8 @@ function convertRawNode(
       name,
       x: relX,
       y: relY,
-      width: Math.max(1, width),
-      height: Math.max(1, height),
+      width: Math.max(1, finalWidth),
+      height: Math.max(1, finalHeight),
       ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
       ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
       reconstructionStrategy: strategy,
@@ -367,14 +452,65 @@ function convertRawNode(
 
   // LINE (<hr>), RECTANGLE, or ELLIPSE
   if (nodeType === 'LINE' || nodeType === 'RECTANGLE' || nodeType === 'ELLIPSE') {
+    // Leaf shape / ::before / ::after whose CSS `background-image` resolved to an inline SVG
+    // (e.g. `background-image: url("data:image/svg+xml;charset=UTF-8,...")` arrow icons) -> crisp VECTOR node!
+    const bgAssetId = raw.backgroundAssetId;
+    const resolvedBgAsset = bgAssetId ? rawAssets[bgAssetId] : undefined;
+    if (
+      options.includeSvgs &&
+      resolvedBgAsset &&
+      (resolvedBgAsset.status === 'inline-svg' || resolvedBgAsset.mimeType === 'image/svg+xml') &&
+      resolvedBgAsset.svgMarkup
+    ) {
+      return {
+        id: raw.id,
+        type: 'VECTOR',
+        name: raw.isPseudo ? `${name} Icon` : name,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: strategy,
+        fills: styles.fills.filter((f) => f.type !== 'IMAGE'),
+        strokes: styles.strokes,
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: styles.cornerRadius,
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        svgAssetId: bgAssetId,
+        svgMarkup: sanitizeSvgMarkup(resolvedBgAsset.svgMarkup),
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          isPseudo: raw.isPseudo,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+          ...(Object.keys(styles.unsupportedCss).length > 0
+            ? { unsupportedCss: styles.unsupportedCss }
+            : {}),
+        },
+      };
+    }
+
     return {
       id: raw.id,
       type: nodeType,
       name,
       x: relX,
       y: relY,
-      width: Math.max(1, width),
-      height: Math.max(1, height),
+      width: Math.max(1, finalWidth),
+      height: Math.max(1, finalHeight),
       ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
       ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
       reconstructionStrategy: strategy,
@@ -396,6 +532,7 @@ function convertRawNode(
         sourceTag: raw.tag,
         sourceId: raw.elementId,
         sourceClasses: raw.classNames,
+        isPseudo: raw.isPseudo,
         positionMode: posMode,
         ...(zIndex !== undefined ? { zIndex } : {}),
         ...(Object.keys(styles.unsupportedCss).length > 0
@@ -477,7 +614,7 @@ function convertRawNode(
         ? round2(layout.padding.top + (innerHeight - effectiveLineH) / 2)
         : layout.padding.top;
 
-    convertedChildren.push({
+    const synthesizedLabel: DesignNode = {
       id: `${raw.id}-label`,
       type: 'TEXT',
       name: cleanLabel.slice(0, 40),
@@ -511,7 +648,73 @@ function convertRawNode(
       metadata: {
         sourceTag: '#text',
       },
-    });
+    };
+
+    // Insert synthesized label BEFORE any ::after pseudo-element so Auto Layout preserves [::before, label, ::after] order!
+    const firstAfterIdx = convertedChildren.findIndex((c) => c.metadata?.isPseudo === 'after');
+    if (firstAfterIdx >= 0) {
+      convertedChildren.splice(firstAfterIdx, 0, synthesizedLabel);
+    } else {
+      convertedChildren.push(synthesizedLabel);
+    }
+  }
+
+  // Empty landmark/button/link FRAME whose sole visual content is an inline SVG CSS background-image -> crisp VECTOR
+  if (
+    !isRoot &&
+    convertedChildren.length === 0 &&
+    !directText &&
+    options.includeSvgs &&
+    raw.backgroundAssetId
+  ) {
+    const resolvedBgAsset = rawAssets[raw.backgroundAssetId];
+    if (
+      resolvedBgAsset &&
+      (resolvedBgAsset.status === 'inline-svg' || resolvedBgAsset.mimeType === 'image/svg+xml') &&
+      resolvedBgAsset.svgMarkup
+    ) {
+      return {
+        id: raw.id,
+        type: 'VECTOR',
+        name,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: strategy,
+        fills: styles.fills.filter((f) => f.type !== 'IMAGE'),
+        strokes: styles.strokes,
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: styles.cornerRadius,
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        svgAssetId: raw.backgroundAssetId,
+        svgMarkup: sanitizeSvgMarkup(resolvedBgAsset.svgMarkup),
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          role: raw.role,
+          href: options.captureLinksAndButtons ? raw.href : undefined,
+          isPseudo: raw.isPseudo,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+          ...(Object.keys(styles.unsupportedCss).length > 0
+            ? { unsupportedCss: styles.unsupportedCss }
+            : {}),
+        },
+      };
+    }
   }
 
   return {
@@ -520,8 +723,8 @@ function convertRawNode(
     name,
     x: relX,
     y: relY,
-    width: Math.max(1, width),
-    height: Math.max(1, height),
+    width: Math.max(1, finalWidth),
+    height: Math.max(1, finalHeight),
     ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
     ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
     reconstructionStrategy: strategy,

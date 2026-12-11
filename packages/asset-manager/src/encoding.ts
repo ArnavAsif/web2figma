@@ -68,12 +68,30 @@ export interface ParsedDataUri {
 }
 
 export function parseDataUri(dataUri: string): ParsedDataUri | null {
-  const match = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/i.exec(dataUri.trim());
-  if (!match) return null;
+  const trimmed = dataUri.trim();
+  if (!/^data:/i.test(trimmed)) return null;
 
-  const mimeType = (match[1] || 'application/octet-stream').toLowerCase().trim();
-  const isBase64 = Boolean(match[2]);
-  const payload = match[3] ?? '';
+  const commaIdx = trimmed.indexOf(',');
+  if (commaIdx === -1) return null;
+
+  const meta = trimmed.slice(5, commaIdx);
+  const payload = trimmed.slice(commaIdx + 1);
+  const parts = meta
+    .split(';')
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  let mimeType = 'application/octet-stream';
+  let isBase64 = false;
+
+  if (parts.length > 0 && parts[0] && !parts[0].includes('=') && parts[0].toLowerCase() !== 'base64') {
+    mimeType = parts[0].toLowerCase();
+  }
+  for (const part of parts) {
+    if (part.toLowerCase() === 'base64') {
+      isBase64 = true;
+    }
+  }
 
   if (isBase64) {
     try {
@@ -84,13 +102,19 @@ export function parseDataUri(dataUri: string): ParsedDataUri | null {
     }
   }
 
+  let decoded = payload;
   try {
-    const decoded = decodeURIComponent(payload);
-    const bytes = new TextEncoder().encode(decoded);
-    return { mimeType, isBase64: false, bytes, text: decoded };
+    decoded = decodeURIComponent(payload);
   } catch {
-    return null;
+    // Some inline SVG data URIs contain unescaped '%' characters (e.g. width="100%");
+    // selectively decode valid %XX hex sequences so valid SVGs are never discarded.
+    decoded = payload.replace(/%([0-9a-fA-F]{2})/g, (_, hex: string) =>
+      String.fromCharCode(parseInt(hex, 16)),
+    );
   }
+
+  const bytes = new TextEncoder().encode(decoded);
+  return { mimeType, isBase64: false, bytes, text: decoded };
 }
 
 export function createDataUri(mimeType: string, bytes: Uint8Array): string {

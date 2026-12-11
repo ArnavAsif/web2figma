@@ -130,6 +130,9 @@ export interface RawGeometry {
   isStackingContext?: boolean;
   transform: string;
   transformOrigin?: string;
+  /** Untransformed CSS layout box dimensions (HTMLElement.offsetWidth/offsetHeight) for accurate rotated/skewed reconstruction */
+  offsetWidth?: number;
+  offsetHeight?: number;
   scrollWidth?: number;
   scrollHeight?: number;
   scrollLeft?: number;

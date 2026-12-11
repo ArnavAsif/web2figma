@@ -1,0 +1,541 @@
+import type { AssetRegistry } from '@web2figma/asset-manager';
+import {
+  sanitizeText,
+  sanitizeUrl,
+  type CaptureOptions,
+  type CaptureStats,
+  type CaptureWarning,
+  type RawElementNode,
+} from '@web2figma/shared-schema';
+import {
+  extractAllBackgroundImageAssets,
+  extractBackgroundImageAsset,
+  extractCanvasElement,
+  extractImageElement,
+  extractInlineSvg,
+  extractVideoPosterElement,
+} from '../assets/mediaExtractor.js';
+import type { CaptureStateMachine } from './stateMachine.js';
+import {
+  ComputedStyleCache,
+  extractGeometry,
+  extractLayoutStyles,
+  extractTypography,
+  extractVisualStyles,
+  parsePseudoContent,
+  px,
+} from './styleExtractor.js';
+import {
+  intersectsViewport,
+  isElementHidden,
+  isExtensionUiElement,
+  isIgnoredTag,
+} from './visibility.js';
+
+export interface TraversalResult {
+  root: RawElementNode;
+  stats: CaptureStats;
+  fontsDetected: string[];
+}
+
+function yieldToMainThread(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function getDirectTextNodes(el: Element): Text[] {
+  const textNodes: Text[] = [];
+  for (const child of Array.from(el.childNodes)) {
+    if (child.nodeType === Node.TEXT_NODE) {
+      const val = child.textContent?.trim();
+      if (val && val.length > 0) {
+        textNodes.push(child as Text);
+      }
+    }
+  }
+  return textNodes;
+}
+
+function measureTextNodeMetrics(
+  textNode: Text,
+  parentRect: DOMRect,
+  style: CSSStyleDeclaration,
+): { rect: DOMRect; lineCount?: number } | null {
+  try {
+    const range = document.createRange();
+    range.selectNodeContents(textNode);
+    const rect = range.getBoundingClientRect();
+    let lineCount: number | undefined;
+    if (typeof range.getClientRects === 'function') {
+      const clientRects = Array.from(range.getClientRects()).filter(
+        (r) => r.width >= 0.5 && r.height >= 0.5,
+      );
+      if (clientRects.length > 0) {
+        // Group client rects by distinct vertical lines (tolerance 3px)
+        const lineTops: number[] = [];
+        for (const r of clientRects) {
+          if (!lineTops.some((t) => Math.abs(t - r.top) < 3)) {
+            lineTops.push(r.top);
+          }
+        }
+        lineCount = Math.max(1, lineTops.length);
+      }
+    }
+    if (rect.width >= 0.5 && rect.height >= 0.5) {
+      return { rect, lineCount };
+    }
+  } catch {
+    // Fall through to safe parent content box fallback
+  }
+
+  // Fallback: NEVER silently discard visible direct text when Range.getBoundingClientRect() returns 0x0
+  if (parentRect.width >= 1 && parentRect.height >= 1) {
+    const padL = px(style.paddingLeft) + px(style.borderLeftWidth);
+    const padR = px(style.paddingRight) + px(style.borderRightWidth);
+    const padT = px(style.paddingTop) + px(style.borderTopWidth);
+    const padB = px(style.paddingBottom) + px(style.borderBottomWidth);
+    const fallbackW = Math.max(1, parentRect.width - padL - padR);
+    const fallbackH = Math.max(1, parentRect.height - padT - padB);
+    return {
+      rect: {
+        x: parentRect.left + padL,
+        y: parentRect.top + padT,
+        left: parentRect.left + padL,
+        top: parentRect.top + padT,
+        right: parentRect.left + padL + fallbackW,
+        bottom: parentRect.top + padT + fallbackH,
+        width: fallbackW,
+        height: fallbackH,
+        toJSON: () => ({}),
+      } as DOMRect,
+      lineCount: undefined,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Extracts a snapshot of visible text inside an interactive element (button/link)
+ * while excluding hidden elements, sr-only spans, and SVG internal <title> tags.
+ */
+function extractVisibleInteractiveText(
+  el: Element,
+  styleCache: ComputedStyleCache,
+): string {
+  const parts: string[] = [];
+  const collect = (node: Node): void => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      const t = (node.textContent ?? '').replace(/\s+/g, ' ').trim();
+      if (t) parts.push(t);
+      return;
+    }
+    if (node.nodeType !== Node.ELEMENT_NODE) return;
+    const childEl = node as Element;
+    const tag = childEl.tagName.toLowerCase();
+    if (tag === 'svg' || isIgnoredTag(tag) || isExtensionUiElement(childEl)) return;
+    const st = styleCache.get(childEl);
+    const r = childEl.getBoundingClientRect();
+    if (isElementHidden(childEl, st, r)) return;
+    for (const c of Array.from(childEl.childNodes)) collect(c);
+  };
+  for (const c of Array.from(el.childNodes)) collect(c);
+  return parts.join(' ').replace(/\s+/g, ' ').trim();
+}
+
+function createPseudoNode(
+  el: Element,
+  pseudo: 'before' | 'after',
+  parentId: string,
+  parentRect: DOMRect,
+  styleCache: ComputedStyleCache,
+  scrollX: number,
+  scrollY: number,
+  detectedFonts: Set<string>,
+  registry: AssetRegistry,
+  options: CaptureOptions,
+): RawElementNode | null {
+  const pStyle = styleCache.getPseudo(el, pseudo === 'before' ? '::before' : '::after');
+  if (!pStyle) return null;
+  const contentText = parsePseudoContent(pStyle.content);
+  if (contentText === null) return null;
+
+  const width = px(pStyle.width);
+  const height = px(pStyle.height);
+  const hasVisibleBg =
+    pStyle.backgroundColor !== 'rgba(0, 0, 0, 0)' && pStyle.backgroundColor !== 'transparent';
+  const hasBgImg = pStyle.backgroundImage && pStyle.backgroundImage !== 'none';
+
+  if (!contentText.trim() && !hasVisibleBg && !hasBgImg) return null;
+  if (!contentText.trim() && width < 1 && height < 1) return null;
+
+  const pseudoRect = new DOMRect(
+    parentRect.left + px(pStyle.left),
+    parentRect.top + px(pStyle.top),
+    width || Math.max(8, contentText.length * (px(pStyle.fontSize) * 0.6)),
+    height || Math.max(8, px(pStyle.fontSize) * 1.2),
+  );
+
+  let backgroundAssetId: string | undefined;
+  if (options.includeBackgroundImages && hasBgImg) {
+    backgroundAssetId = extractBackgroundImageAsset(pStyle.backgroundImage, registry);
+  }
+
+  return {
+    id: `${parentId}-${pseudo}`,
+    tag: el.tagName.toLowerCase(),
+    classNames: [],
+    isPseudo: pseudo,
+    isTextLeaf: Boolean(contentText.trim() && !hasVisibleBg && !hasBgImg),
+    text: contentText.trim() ? sanitizeText(contentText) : undefined,
+    geometry: extractGeometry(pseudoRect, pStyle, scrollX, scrollY),
+    typography: extractTypography(pStyle, detectedFonts),
+    visual: extractVisualStyles(pStyle),
+    layout: extractLayoutStyles(pStyle),
+    backgroundAssetId,
+    children: [],
+  };
+}
+
+/**
+ * Traverses a DOM subtree in batched non-blocking steps, building a RawElementNode tree
+ * without mutating the page or duplicating nested text.
+ */
+export async function traverseDomTree(
+  rootElement: Element,
+  options: CaptureOptions,
+  registry: AssetRegistry,
+  machine: CaptureStateMachine,
+  warnings: CaptureWarning[],
+  unfilteredCache?: Map<string, Uint8Array>,
+): Promise<TraversalResult> {
+  const startMs = performance.now();
+  const styleCache = new ComputedStyleCache();
+  const detectedFonts = new Set<string>();
+  const scrollX = window.scrollX;
+  const scrollY = window.scrollY;
+  const viewportW = window.innerWidth;
+  const viewportH = window.innerHeight;
+  const clipToViewport = options.mode === 'visible-viewport';
+
+  let nodeCounter = 0;
+  let textNodes = 0;
+  let imageNodes = 0;
+  let svgNodes = 0;
+  let unsupportedElements = 0;
+  let truncated = false;
+  let maxDepthWarned = false;
+
+  const walk = async (el: Element, depth: number, isRoot: boolean): Promise<RawElementNode | null> => {
+    machine.throwIfCancelled();
+
+    if (!isRoot && nodeCounter >= options.maxNodes) {
+      if (!truncated) {
+        truncated = true;
+        warnings.push({
+          code: 'MAX_NODES_REACHED',
+          message: `Stopped DOM capture at ${options.maxNodes} elements to protect browser performance. Adjust the limit in Settings if needed.`,
+        });
+      }
+      return null;
+    }
+
+    if (depth > options.maxDepth) {
+      if (!maxDepthWarned) {
+        maxDepthWarned = true;
+        warnings.push({
+          code: 'MAX_DEPTH_REACHED',
+          message: `Skipped nodes deeper than ${options.maxDepth} nesting levels.`,
+        });
+      }
+      return null;
+    }
+
+    if (!isRoot && (isIgnoredTag(el.tagName) || isExtensionUiElement(el))) {
+      return null;
+    }
+
+    const style = styleCache.get(el);
+    const rect = el.getBoundingClientRect();
+
+    if (!isRoot && isElementHidden(el, style, rect)) {
+      return null;
+    }
+
+    if (!isRoot && clipToViewport && !intersectsViewport(rect, viewportW, viewportH)) {
+      return null;
+    }
+
+    nodeCounter += 1;
+
+    // Yield periodically to keep Chrome's main thread smooth
+    if (nodeCounter % 80 === 0) {
+      const pct = 30 + Math.min(35, Math.round((nodeCounter / Math.max(1, options.maxNodes)) * 35));
+      machine.transition('TRAVERSING', pct, `Analyzing DOM elements (${nodeCounter})...`);
+      await yieldToMainThread();
+    }
+
+    const id = `n-${nodeCounter}`;
+    const tag = el.tagName.toLowerCase();
+    const classNames =
+      typeof el.className === 'string'
+        ? el.className.trim().split(/\s+/).filter(Boolean)
+        : Array.from(el.classList || []);
+
+    const geometry = extractGeometry(rect, style, scrollX, scrollY, el);
+    const typography = extractTypography(style, detectedFonts);
+    const visual = extractVisualStyles(style, rect);
+    const layout = extractLayoutStyles(style, el.tagName);
+
+    // Media extraction (including <video> poster/frame support)
+    let media: RawElementNode['media'];
+    if (tag === 'svg' && options.includeSvgs) {
+      media = extractInlineSvg(el as unknown as SVGSVGElement, rect, style, registry);
+      svgNodes += 1;
+    } else if (tag === 'img' && options.includeImages) {
+      media = extractImageElement(
+        el as HTMLImageElement,
+        style,
+        registry,
+        warnings,
+        id,
+        unfilteredCache,
+      );
+      imageNodes += 1;
+    } else if (tag === 'canvas' && options.includeImages) {
+      media = extractCanvasElement(el as HTMLCanvasElement, registry);
+      if (media) imageNodes += 1;
+    } else if (tag === 'video' && options.includeImages && options.captureVideoPosters !== false) {
+      media = extractVideoPosterElement(el as HTMLVideoElement, style, registry);
+      if (media) {
+        imageNodes += 1;
+      } else {
+        unsupportedElements += 1;
+      }
+    } else if (tag === 'iframe' || tag === 'video' || tag === 'object' || tag === 'embed') {
+      unsupportedElements += 1;
+    }
+
+    let backgroundAssetId: string | undefined;
+    let backgroundAssetIds: string[] | undefined;
+    if (options.includeBackgroundImages && visual.backgroundImage !== 'none') {
+      const allBgIds = extractAllBackgroundImageAssets(visual.backgroundImage, registry);
+      if (allBgIds.length > 0) {
+        backgroundAssetId = allBgIds[0];
+        if (allBgIds.length > 1) backgroundAssetIds = allBgIds;
+      }
+    }
+
+    // Form control values & placeholders
+    let inputType: string | undefined;
+    let placeholder: string | undefined;
+    let directFormText: string | undefined;
+    if (tag === 'input') {
+      const inp = el as HTMLInputElement;
+      inputType = inp.type || 'text';
+      placeholder = inp.placeholder || undefined;
+      if (inputType !== 'password') {
+        if (inp.value) {
+          directFormText = sanitizeText(inp.value);
+        } else if (inputType === 'submit') {
+          directFormText = 'Submit';
+        } else if (inputType === 'reset') {
+          directFormText = 'Reset';
+        }
+      }
+    } else if (tag === 'textarea') {
+      const ta = el as HTMLTextAreaElement;
+      placeholder = ta.placeholder || undefined;
+      if (ta.value) directFormText = sanitizeText(ta.value);
+    } else if (tag === 'select') {
+      const sel = el as HTMLSelectElement;
+      const selectedOpt = sel.options[sel.selectedIndex];
+      if (selectedOpt?.text) directFormText = sanitizeText(selectedOpt.text);
+    }
+
+    const anchorHref =
+      tag === 'a' ? sanitizeUrl((el as HTMLAnchorElement).href || el.getAttribute('href') || undefined) : undefined;
+
+    // Stop traversing children inside inline SVGs (serialized as single VECTOR node)
+    const children: RawElementNode[] = [];
+    let directText: string | undefined = directFormText;
+
+    if (tag !== 'svg') {
+      // ::before pseudo-element
+      const beforeNode = createPseudoNode(
+        el,
+        'before',
+        id,
+        rect,
+        styleCache,
+        scrollX,
+        scrollY,
+        detectedFonts,
+        registry,
+        options,
+      );
+      if (beforeNode) {
+        children.push(beforeNode);
+        if (beforeNode.isTextLeaf) textNodes += 1;
+      }
+
+      const openShadowRoot =
+        options.includeShadowDom !== false && el.shadowRoot ? el.shadowRoot : null;
+      const childElements = openShadowRoot
+        ? Array.from(openShadowRoot.children)
+        : Array.from(el.children);
+      const childNodesList = openShadowRoot
+        ? Array.from(openShadowRoot.childNodes)
+        : Array.from(el.childNodes);
+      const directTextNodes = openShadowRoot ? [] : getDirectTextNodes(el);
+
+      if (childElements.length === 0) {
+        // Pure leaf element: attach direct text directly (no synthetic wrapper needed)
+        if (!directText && directTextNodes.length > 0) {
+          const combined = directTextNodes
+            .map((t) => t.textContent ?? '')
+            .join(' ')
+            .replace(/\s+/g, ' ')
+            .trim();
+          if (combined) {
+            directText = sanitizeText(combined);
+            textNodes += 1;
+            // Measure actual browser line count for pure leaf text nodes when Range.getClientRects() succeeds
+            const firstMeasured = measureTextNodeMetrics(directTextNodes[0]!, rect, style);
+            if (firstMeasured?.lineCount !== undefined) {
+              typography.measuredLineCount = firstMeasured.lineCount;
+            }
+          }
+        }
+      } else {
+        // Mixed content: walk childNodes in exact DOM order so text nodes & element children stay ordered
+        let textIdx = 0;
+        for (const childNode of childNodesList) {
+          if (childNode.nodeType === Node.ELEMENT_NODE) {
+            const childRaw = await walk(childNode as Element, depth + 1, false);
+            if (childRaw) children.push(childRaw);
+          } else if (childNode.nodeType === Node.TEXT_NODE) {
+            const rawStr = (childNode.textContent ?? '').replace(/\s+/g, ' ').trim();
+            if (!rawStr) continue;
+            const measured = measureTextNodeMetrics(childNode as Text, rect, style);
+            if (!measured) continue;
+            textIdx += 1;
+            textNodes += 1;
+            children.push({
+              id: `${id}-t${textIdx}`,
+              tag: '#text',
+              classNames: [],
+              isTextLeaf: true,
+              text: sanitizeText(rawStr),
+              geometry: extractGeometry(measured.rect, style, scrollX, scrollY),
+              typography: {
+                ...typography,
+                ...(measured.lineCount !== undefined ? { measuredLineCount: measured.lineCount } : {}),
+              },
+              visual: {
+                ...visual,
+                backgroundColor: 'rgba(0, 0, 0, 0)',
+                backgroundImage: 'none',
+                boxShadow: 'none',
+                borderTop: { width: 0, style: 'none', color: 'transparent' },
+                borderRight: { width: 0, style: 'none', color: 'transparent' },
+                borderBottom: { width: 0, style: 'none', color: 'transparent' },
+                borderLeft: { width: 0, style: 'none', color: 'transparent' },
+              },
+              layout: {
+                ...layout,
+                display: 'inline',
+              },
+              children: [],
+            });
+          }
+        }
+      }
+
+      // ::after pseudo-element
+      const afterNode = createPseudoNode(
+        el,
+        'after',
+        id,
+        rect,
+        styleCache,
+        scrollX,
+        scrollY,
+        detectedFonts,
+        registry,
+        options,
+      );
+      if (afterNode) {
+        children.push(afterNode);
+        if (afterNode.isTextLeaf) textNodes += 1;
+      }
+    }
+
+    const isInteractiveLabelTarget =
+      tag === 'button' ||
+      el.getAttribute('role') === 'button' ||
+      (tag === 'input' && (inputType === 'submit' || inputType === 'button' || inputType === 'reset'));
+
+    const visibleTextSnapshot = isInteractiveLabelTarget
+      ? directFormText || extractVisibleInteractiveText(el, styleCache) || undefined
+      : undefined;
+
+    return {
+      id,
+      tag,
+      elementId: el.id || undefined,
+      classNames,
+      role: el.getAttribute('role') || undefined,
+      href: anchorHref,
+      inputType,
+      placeholder,
+      ariaLabel: el.getAttribute('aria-label') || undefined,
+      text: directText,
+      ...(visibleTextSnapshot ? { visibleTextSnapshot } : {}),
+      geometry,
+      typography,
+      visual,
+      layout,
+      media,
+      backgroundAssetId,
+      ...(backgroundAssetIds ? { backgroundAssetIds } : {}),
+      ...(el.shadowRoot ? { isShadowHost: true } : {}),
+      children,
+    };
+  };
+
+  const rootNode = await walk(rootElement, 0, true);
+  if (!rootNode) {
+    throw new Error('Unable to capture the target root element.');
+  }
+
+  // Ensure root dimensions cover full document when capturing document.body in full-page mode
+  if (options.mode === 'full-page' && rootElement === document.body) {
+    const docStyle = window.getComputedStyle(document.documentElement);
+    const bodyBg = rootNode.visual.backgroundColor;
+    if (
+      (bodyBg === 'rgba(0, 0, 0, 0)' || bodyBg === 'transparent') &&
+      docStyle.backgroundColor &&
+      docStyle.backgroundColor !== 'rgba(0, 0, 0, 0)'
+    ) {
+      rootNode.visual.backgroundColor = docStyle.backgroundColor;
+    }
+  }
+
+  const durationMs = Math.round(performance.now() - startMs);
+
+  return {
+    root: rootNode,
+    fontsDetected: Array.from(detectedFonts),
+    stats: {
+      totalElements: nodeCounter,
+      textNodes,
+      imageNodes,
+      svgNodes,
+      unsupportedElements,
+      missingAssets: 0,
+      embeddedAssets: 0,
+      durationMs,
+      truncated,
+    },
+  };
+}

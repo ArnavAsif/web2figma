@@ -1,0 +1,333 @@
+import { AssetRegistry } from '@web2figma/asset-manager';
+import { convertCaptureToDesign } from '@web2figma/converter';
+import {
+  APP_VERSION,
+  type CaptureOptions,
+  type CaptureViewport,
+  type CaptureWarning,
+  type RawCaptureDocument,
+  type RawElementNode,
+  type Web2FigmaDocument,
+} from '@web2figma/shared-schema';
+import {
+  resolvePendingAssets,
+  type BackgroundAssetFetcher,
+} from '../assets/mediaExtractor.js';
+import {
+  pausePageAnimations,
+  waitForFontsAndImages,
+  waitForInteractiveStateDelay,
+  waitForLayoutStabilization,
+} from './captureState.js';
+import { traverseDomTree } from './domTraversal.js';
+import {
+  captureCurrentPageState,
+  getFullPageDimensions,
+  prepareFullPageForCapture,
+  restorePageState,
+} from './fullPageCapture.js';
+import type { CaptureStateMachine } from './stateMachine.js';
+
+export interface RunCaptureParams {
+  options: CaptureOptions;
+  targetElement?: Element;
+  /** Multiple selected sections for multi-section capture */
+  targetElements?: Element[];
+  viewportOverride?: Partial<CaptureViewport>;
+  machine: CaptureStateMachine;
+  backgroundFetcher?: BackgroundAssetFetcher;
+}
+
+/**
+ * End-to-end in-page website capture pipeline:
+ *   1. Optional interactive state prep countdown + pause animations + wait for fonts & images
+ *   2. Prepares page / lazy-load scroll (for full-page mode)
+ *   3. Traverses DOM (including Shadow DOM & multi-sections) & extracts computed CSS, geometry, typography, media
+ *   4. Resolves images & SVGs safely with CORS handling
+ *   5. Converts raw capture into standardized Web2Figma Design JSON + Visual Fidelity QualityReport
+ *   6. Always restores original scroll position & animation styles in `finally`
+ */
+export async function executeWebsiteCapture(
+  params: RunCaptureParams,
+): Promise<Web2FigmaDocument> {
+  const { options, targetElement, targetElements, viewportOverride, machine, backgroundFetcher } =
+    params;
+  const warnings: CaptureWarning[] = [];
+  const registry = new AssetRegistry();
+  const unfilteredImageCache = new Map<string, Uint8Array>();
+  const savedState = captureCurrentPageState();
+  let restoreAnimations: (() => void) | null = null;
+
+  machine.transition('PREPARING', 4, 'Preparing page for capture...');
+
+  try {
+    // Optional safe delay for interactive UI states (hover/dropdown/menu/modal/accordion/tab)
+    if (options.stateCaptureDelayMs && options.stateCaptureDelayMs > 0) {
+      await waitForInteractiveStateDelay(options.stateCaptureDelayMs, machine.signal, (sec) => {
+        machine.transition(
+          'PREPARING',
+          6,
+          `Position interactive state (${options.captureState ?? 'current'}) — capturing in ${sec}s...`,
+        );
+      });
+    }
+
+    const useStableMode =
+      options.animationMode === 'stable' ||
+      (options.animationMode === undefined && options.pauseAnimations !== false);
+
+    const multiTargets =
+      targetElements && targetElements.length > 0
+        ? targetElements
+        : targetElement
+          ? [targetElement]
+          : [];
+
+    let pageDims = getFullPageDimensions();
+    let originX = 0;
+    let originY = 0;
+    let combinedRoot: RawElementNode;
+    let combinedFonts = new Set<string>();
+    let combinedStats = {
+      totalElements: 0,
+      textNodes: 0,
+      imageNodes: 0,
+      svgNodes: 0,
+      unsupportedElements: 0,
+      missingAssets: 0,
+      embeddedAssets: 0,
+      durationMs: 0,
+      truncated: false,
+    };
+
+    // CRITICAL FIX (Scroll-Reveal Animations): For full-page mode, run the lazy-load & scroll-reveal
+    // sweep BEFORE pausing CSS animations so Framer Motion / AOS / IntersectionObserver sections
+    // actually animate to opacity: 1 before we freeze animations and measure the DOM!
+    if (options.mode === 'full-page' && multiTargets.length === 0) {
+      pageDims = await prepareFullPageForCapture(options, machine, warnings);
+    }
+
+    if (useStableMode) {
+      restoreAnimations = pausePageAnimations();
+    }
+
+    if (options.waitForFontsAndImages) {
+      machine.transition('PREPARING', 28, 'Waiting for web fonts and images...');
+      await waitForFontsAndImages(machine.signal, 2200);
+    }
+
+    // Stabilize layout via 2 requestAnimationFrame cycles so bounding rects aren't captured mid-transition
+    await waitForLayoutStabilization(machine.signal, 2);
+
+    if (multiTargets.length > 1) {
+      // Multi-section capture: capture each selected section cleanly and stack with 48px spacing
+      machine.transition(
+        'TRAVERSING',
+        25,
+        `Capturing ${multiTargets.length} selected sections...`,
+      );
+      const sectionNodes: RawElementNode[] = [];
+      let maxWidth = 320;
+      let cursorY = 0;
+      const SECTION_GAP = 48;
+
+      for (let i = 0; i < multiTargets.length; i++) {
+        machine.throwIfCancelled();
+        const el = multiTargets[i]!;
+        const rect = el.getBoundingClientRect();
+        const sectionOriginX = rect.left + window.scrollX;
+        const sectionOriginY = rect.top + window.scrollY;
+
+        const traversal = await traverseDomTree(
+          el,
+          options,
+          registry,
+          machine,
+          warnings,
+          unfilteredImageCache,
+        );
+        // Shift section tree into unified vertical stack starting at (0, cursorY)
+        const dx = -sectionOriginX;
+        const dy = cursorY - sectionOriginY;
+        const shiftSubtree = (node: RawElementNode): void => {
+          node.geometry.x = Number((node.geometry.x + dx).toFixed(2));
+          node.geometry.y = Number((node.geometry.y + dy).toFixed(2));
+          for (const c of node.children) shiftSubtree(c);
+        };
+        shiftSubtree(traversal.root);
+        traversal.root.elementId = traversal.root.elementId || `section-${i + 1}`;
+        sectionNodes.push(traversal.root);
+
+        maxWidth = Math.max(maxWidth, traversal.root.geometry.width);
+        cursorY += Math.max(1, traversal.root.geometry.height) + SECTION_GAP;
+
+        for (const f of traversal.fontsDetected) combinedFonts.add(f);
+        combinedStats.totalElements += traversal.stats.totalElements;
+        combinedStats.textNodes += traversal.stats.textNodes;
+        combinedStats.imageNodes += traversal.stats.imageNodes;
+        combinedStats.svgNodes += traversal.stats.svgNodes;
+        combinedStats.unsupportedElements += traversal.stats.unsupportedElements;
+        combinedStats.durationMs += traversal.stats.durationMs;
+        if (traversal.stats.truncated) combinedStats.truncated = true;
+      }
+
+      const totalHeight = Math.max(1, cursorY - SECTION_GAP);
+      pageDims = { width: maxWidth, height: totalHeight };
+      originX = 0;
+      originY = 0;
+
+      const template = sectionNodes[0]!;
+      combinedRoot = {
+        id: 'multi-section-root',
+        tag: 'main',
+        elementId: 'Captured Sections',
+        classNames: [],
+        geometry: {
+          ...template.geometry,
+          x: 0,
+          y: 0,
+          width: maxWidth,
+          height: totalHeight,
+          margin: { top: 0, right: 0, bottom: 0, left: 0 },
+          padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        },
+        typography: template.typography,
+        visual: {
+          ...template.visual,
+          backgroundColor: 'rgba(255, 255, 255, 1)',
+          backgroundImage: 'none',
+          boxShadow: 'none',
+        },
+        layout: {
+          ...template.layout,
+          display: 'block',
+        },
+        children: sectionNodes,
+      };
+    } else {
+      const singleTarget = multiTargets[0];
+      let rootElement: Element = singleTarget ?? document.body ?? document.documentElement;
+
+      if (options.mode === 'full-page' && !singleTarget) {
+        // Already prepared via prepareFullPageForCapture() before animations were paused
+        rootElement = document.body ?? document.documentElement;
+      } else if ((options.mode === 'selected-section' || options.mode === 'multi-section') && singleTarget) {
+        const rect = singleTarget.getBoundingClientRect();
+        pageDims = {
+          width: Math.max(1, rect.width),
+          height: Math.max(1, rect.height),
+        };
+        originX = rect.left + window.scrollX;
+        originY = rect.top + window.scrollY;
+      } else if (options.mode === 'visible-viewport') {
+        pageDims = {
+          width: window.innerWidth,
+          height: window.innerHeight,
+        };
+        originX = window.scrollX;
+        originY = window.scrollY;
+      }
+
+      machine.throwIfCancelled();
+      machine.transition('TRAVERSING', 30, 'Extracting DOM structure and computed CSS...');
+
+      const traversal = await traverseDomTree(
+        rootElement,
+        options,
+        registry,
+        machine,
+        warnings,
+        unfilteredImageCache,
+      );
+
+      if (options.mode === 'full-page' && !singleTarget) {
+        traversal.root.geometry.x = 0;
+        traversal.root.geometry.y = 0;
+        traversal.root.geometry.width = pageDims.width;
+        traversal.root.geometry.height = pageDims.height;
+      } else if (options.mode === 'visible-viewport') {
+        traversal.root.geometry.x = originX;
+        traversal.root.geometry.y = originY;
+        traversal.root.geometry.width = pageDims.width;
+        traversal.root.geometry.height = pageDims.height;
+      }
+
+      combinedRoot = traversal.root;
+      combinedFonts = new Set(traversal.fontsDetected);
+      combinedStats = traversal.stats;
+    }
+
+    machine.throwIfCancelled();
+    machine.transition('EXTRACTING_ASSETS', 68, 'Processing images, SVGs, and backgrounds...');
+
+    await resolvePendingAssets(
+      registry,
+      warnings,
+      machine.signal,
+      backgroundFetcher,
+      (done, total) => {
+        const pct = 68 + Math.round((done / Math.max(1, total)) * 18);
+        machine.transition('EXTRACTING_ASSETS', pct, `Processing assets (${done}/${total})...`);
+      },
+      unfilteredImageCache,
+    );
+
+    machine.throwIfCancelled();
+    machine.transition('CONVERTING', 88, 'Converting styles and layout into Web2Figma Design JSON...');
+
+    const assetMap = registry.toRecordMap();
+    let embeddedAssets = 0;
+    let missingAssets = 0;
+    for (const a of Object.values(assetMap)) {
+      if (a.status === 'embedded' || a.status === 'inline-svg') embeddedAssets += 1;
+      else missingAssets += 1;
+    }
+
+    const viewport: CaptureViewport = {
+      preset: viewportOverride?.preset ?? options.viewportPreset,
+      width: viewportOverride?.width ?? window.innerWidth,
+      height: viewportOverride?.height ?? window.innerHeight,
+      devicePixelRatio: window.devicePixelRatio || 1,
+      simulated: viewportOverride?.simulated ?? false,
+      requestedWidth: viewportOverride?.requestedWidth,
+    };
+
+    const rawDocument: RawCaptureDocument = {
+      captureVersion: APP_VERSION,
+      capturedAt: new Date().toISOString(),
+      url: window.location.href,
+      domain: window.location.hostname || 'local-page',
+      title: document.title || window.location.hostname || 'Untitled Page',
+      mode: options.mode,
+      captureState: options.captureState ?? 'current',
+      viewport,
+      pageDimensions: {
+        width: pageDims.width,
+        height: pageDims.height,
+        originX,
+        originY,
+      },
+      options,
+      root: combinedRoot,
+      assets: assetMap,
+      fontsDetected: Array.from(combinedFonts),
+      warnings,
+      stats: {
+        ...combinedStats,
+        embeddedAssets,
+        missingAssets,
+      },
+    };
+
+    const designDocument = convertCaptureToDesign(rawDocument);
+
+    machine.transition('FINALIZING', 96, 'Validating visual fidelity & finalizing package...');
+    machine.transition('COMPLETED', 100, 'Capture completed!');
+    return designDocument;
+  } finally {
+    if (restoreAnimations) restoreAnimations();
+    if (options.mode === 'full-page' && !targetElement && !(targetElements && targetElements.length > 0)) {
+      restorePageState(savedState);
+    }
+  }
+}

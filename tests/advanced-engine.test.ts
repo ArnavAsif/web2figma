@@ -1,0 +1,453 @@
+// @vitest-environment jsdom
+import { beforeEach, describe, expect, it } from 'vitest';
+import {
+  extractTransformRotation,
+  mapBlendMode,
+  parseCssBackgroundLayers,
+  parseTextShadows,
+  sortByVisualStackingOrder,
+} from '@web2figma/converter';
+import {
+  DEFAULT_CAPTURE_OPTIONS,
+  validateWeb2FigmaDocument,
+  type DesignNode,
+  type RawElementNode,
+} from '@web2figma/shared-schema';
+import { executeWebsiteCapture } from '../apps/chrome-extension/src/capture/captureOrchestrator.js';
+import { CaptureStateMachine } from '../apps/chrome-extension/src/capture/stateMachine.js';
+import { FigmaDesignImporter } from '../apps/figma-plugin/src/importer/importOrchestrator.js';
+import { DEFAULT_FIGMA_IMPORT_OPTIONS } from '../apps/figma-plugin/src/messages.js';
+
+function assignRect(el: Element, x: number, y: number, width: number, height: number): void {
+  Object.defineProperty(el, 'getBoundingClientRect', {
+    configurable: true,
+    value: () => ({
+      x,
+      y,
+      left: x,
+      top: y,
+      right: x + width,
+      bottom: y + height,
+      width,
+      height,
+      toJSON: () => ({}),
+    }),
+  });
+}
+
+function findNode(root: DesignNode, predicate: (n: DesignNode) => boolean): DesignNode | undefined {
+  if (predicate(root)) return root;
+  for (const child of root.children) {
+    const found = findNode(child, predicate);
+    if (found) return found;
+  }
+  return undefined;
+}
+
+function installAdvancedMockFigma() {
+  const createdNodes: Array<Record<string, unknown>> = [];
+  const rangeCalls: Array<{ method: string; start: number; end: number; value: unknown }> = [];
+
+  const makeBase = (type: string) => {
+    const children: Array<Record<string, unknown>> = [];
+    const pluginData: Record<string, string> = {};
+    const node: Record<string, unknown> = {
+      type,
+      name: '',
+      x: 0,
+      y: 0,
+      width: 100,
+      height: 100,
+      opacity: 1,
+      rotation: 0,
+      blendMode: 'PASS_THROUGH',
+      fills: [],
+      strokes: [],
+      effects: [],
+      children,
+      removed: false,
+      resize(w: number, h: number) {
+        this.width = w;
+        this.height = h;
+      },
+      appendChild(child: Record<string, unknown>) {
+        children.push(child);
+      },
+      setPluginData(k: string, v: string) {
+        pluginData[k] = v;
+      },
+      remove() {
+        this.removed = true;
+      },
+    };
+    createdNodes.push(node);
+    return node;
+  };
+
+  const page = makeBase('PAGE');
+  page.selection = [];
+
+  const mockFigma = {
+    currentPage: page,
+    viewport: { scrollAndZoomIntoView: () => {} },
+    createFrame: () => makeBase('FRAME'),
+    createRectangle: () => makeBase('RECTANGLE'),
+    createEllipse: () => makeBase('ELLIPSE'),
+    createLine: () => makeBase('LINE'),
+    createText: () => {
+      const t = makeBase('TEXT');
+      t.characters = '';
+      t.setRangeFontName = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'fontName', start: s, end: e, value: v });
+      t.setRangeFontSize = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'fontSize', start: s, end: e, value: v });
+      t.setRangeFills = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'fills', start: s, end: e, value: v });
+      t.setRangeTextDecoration = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'decoration', start: s, end: e, value: v });
+      t.setRangeLetterSpacing = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'letterSpacing', start: s, end: e, value: v });
+      t.setRangeHyperlink = (s: number, e: number, v: unknown) =>
+        rangeCalls.push({ method: 'hyperlink', start: s, end: e, value: v });
+      return t;
+    },
+    createNodeFromSvg: (svg: string) => {
+      const f = makeBase('FRAME');
+      f.svgSource = svg;
+      return f;
+    },
+    createImage: (bytes: Uint8Array) => ({ hash: `hash-${bytes.byteLength}` }),
+    group: (nodes: Array<Record<string, unknown>>, parent: Record<string, unknown>) => {
+      const g = makeBase('GROUP');
+      g.children = nodes;
+      (parent.children as Array<Record<string, unknown>>).push(g);
+      return g;
+    },
+    loadFontAsync: async (font: { family: string; style: string }) => {
+      const allowed = new Set(['Inter::Regular', 'Inter::Bold', 'Inter::Italic', 'Inter::Medium']);
+      if (!allowed.has(`${font.family}::${font.style}`)) {
+        throw new Error(`Unavailable font ${font.family} ${font.style}`);
+      }
+    },
+  };
+
+  (globalThis as Record<string, unknown>).figma = mockFigma;
+  return { createdNodes, rangeCalls, page };
+}
+
+beforeEach(() => {
+  document.body.innerHTML = '';
+  document.title = 'Advanced Upgrade Test';
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 });
+  Object.defineProperty(window, 'innerHeight', { configurable: true, value: 900 });
+  window.scrollTo = (() => {}) as typeof window.scrollTo;
+  const origGetComputedStyle = window.getComputedStyle.bind(window);
+  window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+    if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+    const computed = origGetComputedStyle(el);
+    // jsdom's cssstyle parser strips modern CSS properties like backdrop-filter & clip-path;
+    // expose them faithfully from inline style attributes to match real Chrome CSSOM behavior.
+    const rawStyleAttr = el.getAttribute('style') ?? '';
+    const backdropMatch = /backdrop-filter\s*:\s*([^;]+)/i.exec(rawStyleAttr);
+    const clipMatch = /clip-path\s*:\s*([^;]+)/i.exec(rawStyleAttr);
+    if (!backdropMatch && !clipMatch) return computed;
+
+    return new Proxy(computed, {
+      get(target, prop, receiver) {
+        if (prop === 'clipPath' && clipMatch?.[1]) return clipMatch[1].trim();
+        if (prop === 'getPropertyValue') {
+          return (name: string) => {
+            if (name === 'backdrop-filter' && backdropMatch?.[1]) return backdropMatch[1].trim();
+            if (name === 'clip-path' && clipMatch?.[1]) return clipMatch[1].trim();
+            return target.getPropertyValue(name);
+          };
+        }
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === 'function' ? val.bind(target) : val;
+      },
+    });
+  }) as typeof window.getComputedStyle;
+  assignRect(document.body, 0, 0, 1440, 1200);
+});
+
+describe('Advanced v1.1.0 Web2Figma Engine Upgrades', () => {
+  it('maintains 100% backwards compatibility with v1.0.0 Web2Figma JSON documents', () => {
+    const legacyV100 = {
+      schemaVersion: '1.0.0',
+      metadata: {
+        schemaVersion: '1.0.0',
+        generator: 'Web2Figma Chrome Extension 1.0.0',
+        capturedAt: '2026-01-01T00:00:00.000Z',
+        url: 'https://legacy.example.com',
+        domain: 'legacy.example.com',
+        title: 'Legacy Capture',
+        mode: 'full-page',
+        viewport: { preset: 'desktop', width: 1440, height: 900, devicePixelRatio: 1, simulated: false },
+        pageWidth: 1440,
+        pageHeight: 900,
+        fontsDetected: ['Inter'],
+      },
+      root: {
+        id: 'root',
+        type: 'FRAME',
+        name: 'Legacy (1440px)',
+        x: 0,
+        y: 0,
+        width: 1440,
+        height: 900,
+        fills: [],
+        strokes: [],
+        effects: [],
+        opacity: 1,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: true,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        children: [],
+      },
+      assets: {},
+      stats: {
+        totalNodes: 1,
+        frameNodes: 1,
+        textNodes: 0,
+        imageNodes: 0,
+        vectorNodes: 0,
+        shapeNodes: 0,
+        autoLayoutFrames: 0,
+        unsupportedElements: 0,
+        missingAssets: 0,
+        embeddedAssets: 0,
+      },
+      warnings: [],
+    };
+
+    const result = validateWeb2FigmaDocument(legacyV100);
+    expect(result.valid).toBe(true);
+    expect(result.errors).toHaveLength(0);
+    expect(result.warnings.some((w) => w.path === '$.schemaVersion')).toBe(true);
+  });
+
+  it('parses multi-layer CSS backgrounds in bottom-to-top Figma paint order, blend modes, text shadows, and 2D rotations', () => {
+    const layers = parseCssBackgroundLayers(
+      'linear-gradient(180deg, rgba(0,0,0,0.4), rgba(0,0,0,0.8)), url("https://cdn.example.com/bg.jpg")',
+    );
+    expect(layers).toHaveLength(2);
+    // CSS lists gradient on top, url on bottom -> Figma order reverses so url is index 0, gradient is index 1
+    expect(layers[0]?.kind).toBe('url');
+    expect(layers[1]?.kind).toBe('gradient');
+
+    expect(mapBlendMode('multiply')).toBe('MULTIPLY');
+    expect(mapBlendMode('overlay')).toBe('OVERLAY');
+    expect(mapBlendMode('normal')).toBe('PASS_THROUGH');
+
+    const textShadows = parseTextShadows('0px 2px 4px rgba(0, 0, 0, 0.35)');
+    expect(textShadows).toHaveLength(1);
+    expect(textShadows[0]?.type).toBe('DROP_SHADOW');
+    expect(textShadows[0]?.radius).toBe(4);
+
+    // 45-degree clockwise CSS matrix(cos45, sin45, -sin45, cos45, 0, 0)
+    const rot = extractTransformRotation('matrix(0.707107, 0.707107, -0.707107, 0.707107, 0, 0)');
+    expect(rot.rotationDeg).toBeCloseTo(45, 0);
+    expect(rot.unsupported).toBeUndefined();
+
+    const mat3d = extractTransformRotation('matrix3d(1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)');
+    expect(mat3d.unsupported).toBeDefined();
+  });
+
+  it('sorts children into accurate CSS z-index stacking order', () => {
+    const makeStub = (id: string, position: string, zIndex: string): RawElementNode =>
+      ({
+        id,
+        tag: 'div',
+        classNames: [],
+        geometry: { position, zIndex },
+      }) as unknown as RawElementNode;
+
+    const sorted = sortByVisualStackingOrder([
+      makeStub('modal', 'fixed', '50'),
+      makeStub('bg-glow', 'absolute', '-1'),
+      makeStub('main-flow', 'static', 'auto'),
+      makeStub('sticky-nav', 'sticky', '10'),
+      makeStub('rel-zero', 'relative', 'auto'),
+    ]);
+
+    expect(sorted.map((n) => n.id)).toEqual([
+      'bg-glow',
+      'main-flow',
+      'rel-zero',
+      'sticky-nav',
+      'modal',
+    ]);
+  });
+
+  it('consolidates rich inline text, detects ellipses, numbers repeated cards, captures Shadow DOM + video posters + backdrop blur, and imports into Figma', async () => {
+    const pngDataUri =
+      'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+
+    document.body.innerHTML = `
+      <header id="glass-nav" style="position:sticky;top:0;z-index:20;background-color:rgba(255,255,255,0.8);backdrop-filter:blur(12px);mix-blend-mode:multiply;">
+        <div class="status-dot" style="width:20px;height:20px;border-radius:999px;background-color:#22c55e;"></div>
+      </header>
+
+      <section id="rich-hero">
+        <p id="rich-para" style="font-size:16px;color:#0f172a;text-shadow:0px 1px 2px rgba(0,0,0,0.2);">
+          Ship <strong style="font-weight:700;color:#2563eb;">faster</strong> with <a href="https://web2figma.dev" style="text-decoration:underline;color:#2563eb;">Web2Figma</a>
+        </p>
+        <div id="rotated-badge" style="transform:rotate(15deg);background-color:#2563eb;width:80px;height:32px;clip-path:polygon(0 0, 100% 0, 90% 100%, 0 100%);"></div>
+        <video id="demo-vid" poster="${pngDataUri}" style="width:480px;height:270px;object-fit:cover;"></video>
+      </section>
+
+      <section id="cards-grid">
+        <article class="product-card" style="background-color:#ffffff;border:1px solid #e2e8f0;padding:16px;"><h3>Alpha</h3></article>
+        <article class="product-card" style="background-color:#ffffff;border:1px solid #e2e8f0;padding:16px;"><h3>Beta</h3></article>
+      </section>
+
+      <div id="shadow-host"></div>
+    `;
+
+    // Attach real Open Shadow DOM web component
+    const host = document.getElementById('shadow-host')!;
+    const shadow = host.attachShadow({ mode: 'open' });
+    shadow.innerHTML = `<div class="shadow-banner" style="background-color:#eff6ff;padding:12px;"><span>Inside Shadow DOM</span></div>`;
+
+    // Assign deterministic bounding rects
+    const set = (el: Element | null, x: number, y: number, w: number, h: number) => {
+      if (el) assignRect(el, x, y, w, h);
+    };
+    set(document.getElementById('glass-nav'), 0, 0, 1440, 64);
+    set(document.querySelector('.status-dot'), 20, 22, 20, 20);
+    set(document.getElementById('rich-hero'), 0, 64, 1440, 420);
+    set(document.getElementById('rich-para'), 32, 80, 500, 28);
+    set(document.querySelector('#rich-para strong'), 70, 80, 50, 20);
+    set(document.querySelector('#rich-para a'), 155, 80, 85, 20);
+    set(document.getElementById('rotated-badge'), 32, 120, 80, 32);
+    set(document.getElementById('demo-vid'), 32, 170, 480, 270);
+    set(document.getElementById('cards-grid'), 0, 500, 1440, 220);
+    const cards = document.querySelectorAll('.product-card');
+    set(cards[0] ?? null, 32, 520, 300, 180);
+    set(cards[1] ?? null, 356, 520, 300, 180);
+    document.querySelectorAll('.product-card h3').forEach((h, i) => set(h, 48 + i * 324, 536, 120, 24));
+    set(host, 0, 740, 1440, 80);
+    set(shadow.querySelector('.shadow-banner'), 32, 750, 400, 50);
+    set(shadow.querySelector('.shadow-banner span'), 44, 762, 160, 20);
+
+    // Patch jsdom Range.getBoundingClientRect for mixed text nodes inside #rich-para
+    const origCreateRange = document.createRange.bind(document);
+    document.createRange = () => {
+      const r = origCreateRange();
+      r.getBoundingClientRect = () =>
+        ({ x: 32, y: 80, left: 32, top: 80, right: 240, bottom: 100, width: 208, height: 20, toJSON: () => ({}) }) as DOMRect;
+      return r;
+    };
+
+    const design = await executeWebsiteCapture({
+      options: {
+        ...DEFAULT_CAPTURE_OPTIONS,
+        pauseAnimations: true,
+        waitForFontsAndImages: true,
+        includeShadowDom: true,
+        captureVideoPosters: true,
+        scrollStepDelayMs: 1,
+      },
+      machine: new CaptureStateMachine(),
+    });
+
+    // Animation pause style must have been cleaned up in finally
+    expect(document.getElementById('web2figma-pause-animations')).toBeNull();
+
+    // 1. Ellipse detected for circular status dot
+    const dot = findNode(design.root, (n) => n.type === 'ELLIPSE');
+    expect(dot).toBeDefined();
+
+    // 2. Backdrop blur & multiply blendMode preserved on glass nav
+    const nav = findNode(design.root, (n) => n.metadata?.sourceId === 'glass-nav');
+    expect(nav?.blendMode).toBe('MULTIPLY');
+    expect(nav?.effects.some((e) => e.type === 'BACKGROUND_BLUR' && e.radius === 12)).toBe(true);
+
+    // 3. Rich inline text consolidated into single TEXT node with textRuns
+    const richText = findNode(design.root, (n) => n.metadata?.sourceId === 'rich-para');
+    expect(richText?.type).toBe('TEXT');
+    expect(richText?.text).toContain('Ship');
+    expect(richText?.text).toContain('faster');
+    expect(richText?.text).toContain('Web2Figma');
+    expect(richText?.textRuns?.length).toBeGreaterThanOrEqual(3);
+    expect(richText?.textRuns?.some((r) => r.href?.startsWith('https://web2figma.dev'))).toBe(true);
+
+    // 4. Video poster converted to IMAGE node with embedded asset
+    const vid = findNode(design.root, (n) => n.metadata?.sourceId === 'demo-vid');
+    expect(vid?.type).toBe('IMAGE');
+    expect(vid?.imageAssetId).toBeDefined();
+
+    // 5. Repeated sibling cards numbered cleanly ("01", "02")
+    const card01 = findNode(design.root, (n) => n.name.endsWith('01'));
+    const card02 = findNode(design.root, (n) => n.name.endsWith('02'));
+    expect(card01).toBeDefined();
+    expect(card02).toBeDefined();
+
+    // 6. Shadow DOM content captured
+    const shadowText = findNode(design.root, (n) => n.type === 'TEXT' && n.text === 'Inside Shadow DOM');
+    expect(shadowText).toBeDefined();
+
+    // 7. Visual Fidelity QualityReport accurately reflects unsupported clip-path (never fakes 100%)
+    expect(design.qualityReport).toBeDefined();
+    expect(design.qualityReport!.estimatedScore).toBeLessThan(100);
+    expect(design.qualityReport!.unsupportedCssProperties).toContain('clipPath');
+
+    // 8. Import into Mock Figma Plugin & verify ELLIPSE, rich text range APIs, rotation, and side-by-side multi-viewport placement!
+    const { createdNodes, rangeCalls, page } = installAdvancedMockFigma();
+    const importer = new FigmaDesignImporter();
+    const reportDesktop = await importer.importDocument(
+      design,
+      {},
+      {},
+      DEFAULT_FIGMA_IMPORT_OPTIONS,
+      () => {},
+    );
+
+    expect(reportDesktop).not.toBeNull();
+    expect(reportDesktop!.failedCount).toBe(0);
+    expect(createdNodes.some((n) => n.type === 'ELLIPSE')).toBe(true);
+    expect(rangeCalls.some((c) => c.method === 'fontName')).toBe(true);
+    expect(rangeCalls.some((c) => c.method === 'hyperlink')).toBe(true);
+
+    // Second import (e.g. Mobile viewport) should be placed cleanly to the right with 120px gap!
+    const mobileClone = structuredClone(design);
+    mobileClone.root.width = 390;
+    mobileClone.root.name = 'Mobile (390px)';
+    await importer.importDocument(mobileClone, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
+    const pageChildren = page.children as Array<{ x: number; width: number }>;
+    expect(pageChildren).toHaveLength(2);
+    expect(pageChildren[1]!.x).toBe(pageChildren[0]!.x + pageChildren[0]!.width + 120);
+  });
+
+  it('captures multiple selected sections into one organized vertical document', async () => {
+    document.body.innerHTML = `
+      <section id="sec-a" style="background-color:#ffffff;"><p>Section Alpha</p></section>
+      <section id="sec-b" style="background-color:#f8fafc;"><p>Section Beta</p></section>
+    `;
+    const secA = document.getElementById('sec-a')!;
+    const secB = document.getElementById('sec-b')!;
+    assignRect(secA, 0, 100, 1000, 200);
+    assignRect(secA.querySelector('p')!, 20, 120, 200, 24);
+    assignRect(secB, 0, 600, 800, 180);
+    assignRect(secB.querySelector('p')!, 20, 620, 200, 24);
+
+    const multiDesign = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, mode: 'multi-section' },
+      targetElements: [secA, secB],
+      machine: new CaptureStateMachine(),
+    });
+
+    expect(multiDesign.metadata.mode).toBe('multi-section');
+    expect(multiDesign.metadata.pageWidth).toBe(1000);
+    // 200 + 48 gap + 180 = 428
+    expect(multiDesign.metadata.pageHeight).toBe(428);
+    expect(multiDesign.root.children).toHaveLength(2);
+    expect(multiDesign.root.children[0]?.y).toBe(0);
+    expect(multiDesign.root.children[1]?.y).toBe(248);
+  });
+});

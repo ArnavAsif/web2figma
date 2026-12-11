@@ -1,0 +1,725 @@
+import {
+  APP_VERSION,
+  SCHEMA_VERSION,
+  sanitizeSvgMarkup,
+  sanitizeText,
+  type AssetManifestEntry,
+  type CaptureOptions,
+  type CaptureWarning,
+  type DesignNode,
+  type DesignStats,
+  type Paint,
+  type RawCaptureDocument,
+  type RawElementNode,
+  type ReconstructionStrategy,
+  type Web2FigmaDocument,
+} from '@web2figma/shared-schema';
+import { buildQualityReport } from './fidelityValidator.js';
+import { mapLayout } from './layoutMapper.js';
+import {
+  assignRepeatedSiblingNames,
+  buildLayerName,
+  classifyNodeType,
+  hasVisualContainerBox,
+} from './nodeClassifier.js';
+import { tryConsolidateRichText } from './richTextMerger.js';
+import { sortByVisualStackingOrder } from './stackingOrder.js';
+import {
+  mapObjectFitToScaleMode,
+  mapVisualStyles,
+  parseTextShadows,
+} from './styleMapper.js';
+import { optimizeDesignTree } from './treeOptimizer.js';
+import { mapTypography } from './typographyMapper.js';
+
+function round2(n: number): number {
+  return Number.isFinite(n) ? Number(n.toFixed(2)) : 0;
+}
+
+function mapPositionMode(
+  pos: string,
+): 'STATIC' | 'RELATIVE' | 'ABSOLUTE' | 'FIXED' | 'STICKY' {
+  switch (pos.toLowerCase().trim()) {
+    case 'relative':
+      return 'RELATIVE';
+    case 'absolute':
+      return 'ABSOLUTE';
+    case 'fixed':
+      return 'FIXED';
+    case 'sticky':
+      return 'STICKY';
+    default:
+      return 'STATIC';
+  }
+}
+
+function parseOptionalZIndex(z: string | undefined): number | undefined {
+  if (!z || z === 'auto') return undefined;
+  const num = parseInt(z, 10);
+  return Number.isFinite(num) ? num : undefined;
+}
+
+function resolveStrategy(unsupportedCss: Record<string, string>): ReconstructionStrategy {
+  return Object.keys(unsupportedCss).length > 0 ? 'HYBRID_PARTIAL' : 'EDITABLE';
+}
+
+function convertRawNode(
+  raw: RawElementNode,
+  parentAbsX: number,
+  parentAbsY: number,
+  parentHasAutoLayout: boolean,
+  options: CaptureOptions,
+  warnings: CaptureWarning[],
+  isRoot: boolean,
+  rawAssets: Record<string, import('@web2figma/shared-schema').RawAssetRecord> = {},
+): DesignNode | null {
+  const width = Math.max(0, round2(raw.geometry.width));
+  const height = Math.max(0, round2(raw.geometry.height));
+
+  if (!isRoot && width < 0.5 && height < 0.5 && raw.children.length === 0 && !raw.text?.trim()) {
+    return null;
+  }
+
+  const styles = mapVisualStyles(raw, options, warnings);
+  const nodeType = isRoot ? 'FRAME' : classifyNodeType(raw, styles);
+  const name = isRoot
+    ? raw.elementId || 'Captured Page'
+    : buildLayerName(raw, nodeType);
+
+  const relX = isRoot ? 0 : round2(raw.geometry.x - parentAbsX);
+  const relY = isRoot ? 0 : round2(raw.geometry.y - parentAbsY);
+
+  const posMode = mapPositionMode(raw.geometry.position);
+  const zIndex = parseOptionalZIndex(raw.geometry.zIndex);
+  const isAbsInAutoLayout =
+    parentHasAutoLayout && (posMode === 'ABSOLUTE' || posMode === 'FIXED');
+  const strategy = resolveStrategy(styles.unsupportedCss);
+
+  // Rich-text consolidation for inline-formatted paragraphs/headings (e.g. <p>Hello <strong>world</strong></p>)
+  if (!isRoot && nodeType === 'FRAME' && !hasVisualContainerBox(styles)) {
+    const rich = tryConsolidateRichText(raw, options);
+    if (rich) {
+      const typography = options.extractTypography
+        ? mapTypography(raw.typography, { text: rich.text, boxHeight: height })
+        : undefined;
+      const textEffects = [
+        ...styles.effects,
+        ...(options.includeBordersAndShadows
+          ? parseTextShadows(raw.typography.textShadow ?? raw.visual.textShadow)
+          : []),
+      ];
+      return {
+        id: raw.id,
+        type: 'TEXT',
+        name: buildLayerName({ ...raw, text: rich.text }, 'TEXT'),
+        x: relX,
+        y: relY,
+        width: Math.max(1, width),
+        height: Math.max(1, height),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: strategy,
+        fills:
+          styles.textClippedFills.length > 0
+            ? styles.textClippedFills
+            : typography
+              ? [{ type: 'SOLID', color: typography.color, visible: true }]
+              : [],
+        strokes: [],
+        effects: textEffects,
+        opacity: styles.opacity,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'AUTO',
+        counterAxisSizingMode: 'AUTO',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        typography,
+        text: rich.text,
+        textRuns: rich.runs,
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          role: raw.role,
+          href: raw.href,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+          ...(Object.keys(styles.unsupportedCss).length > 0
+            ? { unsupportedCss: styles.unsupportedCss }
+            : {}),
+        },
+      };
+    }
+  }
+
+  // TEXT node
+  if (nodeType === 'TEXT') {
+    const textContent = sanitizeText(raw.text ?? '');
+    const typography = options.extractTypography
+      ? mapTypography(raw.typography, { text: textContent, boxHeight: height })
+      : undefined;
+    const textEffects = [
+      ...styles.effects,
+      ...(options.includeBordersAndShadows
+        ? parseTextShadows(raw.typography.textShadow ?? raw.visual.textShadow)
+        : []),
+    ];
+    return {
+      id: raw.id,
+      type: 'TEXT',
+      name,
+      x: relX,
+      y: relY,
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+      ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+      reconstructionStrategy: strategy,
+      fills:
+        styles.textClippedFills.length > 0
+          ? styles.textClippedFills
+          : typography
+            ? [{ type: 'SOLID', color: typography.color, visible: true }]
+            : [],
+      strokes: [],
+      effects: textEffects,
+      opacity: styles.opacity,
+      cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+      clipping: false,
+      layoutMode: 'NONE',
+      primaryAxisSizingMode: 'AUTO',
+      counterAxisSizingMode: 'AUTO',
+      ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      itemSpacing: 0,
+      constraints: { horizontal: 'MIN', vertical: 'MIN' },
+      typography,
+      text: textContent,
+      children: [],
+      metadata: {
+        sourceTag: raw.tag,
+        sourceId: raw.elementId,
+        sourceClasses: raw.classNames,
+        role: raw.role,
+        href: raw.href,
+        isPseudo: raw.isPseudo,
+        positionMode: posMode,
+        ...(zIndex !== undefined ? { zIndex } : {}),
+        ...(Object.keys(styles.unsupportedCss).length > 0
+          ? { unsupportedCss: styles.unsupportedCss }
+          : {}),
+      },
+    };
+  }
+
+  // IMAGE node (including <img>, <canvas>, and <video> poster)
+  if (nodeType === 'IMAGE') {
+    const assetId = raw.media?.assetId;
+    const resolvedAsset = assetId ? rawAssets[assetId] : undefined;
+
+    // External `.svg` <img> files that resolved to SVG markup should become crisp VECTOR nodes!
+    if (
+      options.includeSvgs &&
+      resolvedAsset &&
+      (resolvedAsset.status === 'inline-svg' || resolvedAsset.mimeType === 'image/svg+xml') &&
+      resolvedAsset.svgMarkup
+    ) {
+      return {
+        id: raw.id,
+        type: 'VECTOR',
+        name: name.replace(/^Image · /, 'Vector · '),
+        x: relX,
+        y: relY,
+        width: Math.max(1, width),
+        height: Math.max(1, height),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: strategy,
+        fills: styles.fills,
+        strokes: styles.strokes,
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: styles.cornerRadius,
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        svgAssetId: assetId,
+        svgMarkup: sanitizeSvgMarkup(resolvedAsset.svgMarkup),
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          alt: raw.media?.alt,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+          ...(Object.keys(styles.unsupportedCss).length > 0
+            ? { unsupportedCss: styles.unsupportedCss }
+            : {}),
+        },
+      };
+    }
+
+    const fills: Paint[] = [...styles.fills];
+    if (options.includeImages && assetId) {
+      fills.push({
+        type: 'IMAGE',
+        imageAssetId: assetId,
+        scaleMode: mapObjectFitToScaleMode(raw.media?.objectFit),
+        ...(raw.media?.objectPosition ? { objectPosition: raw.media.objectPosition } : {}),
+        ...(raw.media?.naturalWidth ? { naturalWidth: raw.media.naturalWidth } : {}),
+        ...(raw.media?.naturalHeight ? { naturalHeight: raw.media.naturalHeight } : {}),
+        visible: true,
+      });
+    }
+    return {
+      id: raw.id,
+      type: 'IMAGE',
+      name,
+      x: relX,
+      y: relY,
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+      ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+      reconstructionStrategy: raw.media?.kind === 'canvas' ? 'RASTER_FALLBACK' : strategy,
+      fills,
+      strokes: styles.strokes,
+      effects: styles.effects,
+      opacity: styles.opacity,
+      cornerRadius: styles.cornerRadius,
+      clipping: true,
+      layoutMode: 'NONE',
+      primaryAxisSizingMode: 'FIXED',
+      counterAxisSizingMode: 'FIXED',
+      ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      itemSpacing: 0,
+      constraints: { horizontal: 'MIN', vertical: 'MIN' },
+      imageAssetId: assetId,
+      children: [],
+      metadata: {
+        sourceTag: raw.tag,
+        sourceId: raw.elementId,
+        sourceClasses: raw.classNames,
+        alt: raw.media?.alt,
+        positionMode: posMode,
+        ...(zIndex !== undefined ? { zIndex } : {}),
+        ...(Object.keys(styles.unsupportedCss).length > 0
+          ? { unsupportedCss: styles.unsupportedCss }
+          : {}),
+      },
+    };
+  }
+
+  // VECTOR (SVG) node
+  if (nodeType === 'VECTOR') {
+    const cleanSvg = raw.media?.svgMarkup ? sanitizeSvgMarkup(raw.media.svgMarkup) : undefined;
+    return {
+      id: raw.id,
+      type: 'VECTOR',
+      name,
+      x: relX,
+      y: relY,
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+      ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+      reconstructionStrategy: strategy,
+      fills: styles.fills,
+      strokes: styles.strokes,
+      effects: styles.effects,
+      opacity: styles.opacity,
+      cornerRadius: styles.cornerRadius,
+      clipping: false,
+      layoutMode: 'NONE',
+      primaryAxisSizingMode: 'FIXED',
+      counterAxisSizingMode: 'FIXED',
+      ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      itemSpacing: 0,
+      constraints: { horizontal: 'MIN', vertical: 'MIN' },
+      svgAssetId: raw.media?.assetId,
+      svgMarkup: cleanSvg,
+      children: [],
+      metadata: {
+        sourceTag: raw.tag,
+        sourceId: raw.elementId,
+        sourceClasses: raw.classNames,
+        positionMode: posMode,
+        ...(zIndex !== undefined ? { zIndex } : {}),
+        ...(Object.keys(styles.unsupportedCss).length > 0
+          ? { unsupportedCss: styles.unsupportedCss }
+          : {}),
+      },
+    };
+  }
+
+  // LINE (<hr>), RECTANGLE, or ELLIPSE
+  if (nodeType === 'LINE' || nodeType === 'RECTANGLE' || nodeType === 'ELLIPSE') {
+    return {
+      id: raw.id,
+      type: nodeType,
+      name,
+      x: relX,
+      y: relY,
+      width: Math.max(1, width),
+      height: Math.max(1, height),
+      ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+      ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+      reconstructionStrategy: strategy,
+      fills: styles.fills,
+      strokes: styles.strokes,
+      effects: styles.effects,
+      opacity: styles.opacity,
+      cornerRadius: styles.cornerRadius,
+      clipping: styles.clipping,
+      layoutMode: 'NONE',
+      primaryAxisSizingMode: 'FIXED',
+      counterAxisSizingMode: 'FIXED',
+      ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      itemSpacing: 0,
+      constraints: { horizontal: 'MIN', vertical: 'MIN' },
+      children: [],
+      metadata: {
+        sourceTag: raw.tag,
+        sourceId: raw.elementId,
+        sourceClasses: raw.classNames,
+        positionMode: posMode,
+        ...(zIndex !== undefined ? { zIndex } : {}),
+        ...(Object.keys(styles.unsupportedCss).length > 0
+          ? { unsupportedCss: styles.unsupportedCss }
+          : {}),
+      },
+    };
+  }
+
+  // FRAME container (including buttons, styled links, inputs, sections, divs)
+  const layout = mapLayout(raw, options);
+  const childAutoLayout = layout.layoutMode !== 'NONE';
+  let orderedRawChildren = layout.reverseChildren ? [...raw.children].reverse() : raw.children;
+
+  // Apply CSS stacking/z-index paint order for non-Auto-Layout containers
+  if (!childAutoLayout) {
+    orderedRawChildren = sortByVisualStackingOrder(orderedRawChildren);
+  }
+
+  const convertedChildren: DesignNode[] = [];
+  for (const child of orderedRawChildren) {
+    const converted = convertRawNode(
+      child,
+      raw.geometry.x,
+      raw.geometry.y,
+      childAutoLayout,
+      options,
+      warnings,
+      false,
+      rawAssets,
+    );
+    if (converted) convertedChildren.push(converted);
+  }
+
+  const tagLower = raw.tag.toLowerCase();
+  const isButton = tagLower === 'button' || raw.role === 'button' ||
+    (tagLower === 'input' && (raw.inputType === 'submit' || raw.inputType === 'button' || raw.inputType === 'reset'));
+  const isLink = tagLower === 'a' || Boolean(raw.href);
+
+  // Synthesize editable TEXT child inside buttons, inputs, or styled containers with direct text.
+  // CRITICAL FIX (P0-BTN-1): Check whether a non-pseudo TEXT child already exists rather than requiring
+  // `convertedChildren.length === 0`, so buttons with `::before`/`::after` pseudo-elements or icons NEVER lose their label!
+  const directText =
+    raw.text?.trim() ||
+    ((raw.tag === 'input' || raw.tag === 'textarea') && raw.placeholder?.trim()
+      ? raw.placeholder.trim()
+      : '');
+
+  const hasNonPseudoTextChild = convertedChildren.some(
+    (c) => c.type === 'TEXT' && !c.metadata?.isPseudo && Boolean(c.text?.trim()),
+  );
+
+  if (directText && !hasNonPseudoTextChild) {
+    const cleanLabel = sanitizeText(directText);
+    const innerWidth = Math.max(1, round2(width - layout.padding.left - layout.padding.right));
+    const innerHeight = Math.max(1, round2(height - layout.padding.top - layout.padding.bottom));
+    const typography = options.extractTypography
+      ? mapTypography(raw.typography, {
+          text: cleanLabel,
+          boxHeight: innerHeight,
+          isButtonLabel: isButton || isLink,
+        })
+      : undefined;
+
+    if (typography && isButton) {
+      // HTML <button> centers text vertically by default
+      typography.textAlignVertical = typography.textAlignVertical ?? 'CENTER';
+      if (raw.typography.textAlign === 'left' || !raw.typography.textAlign) {
+        // Keep explicit left if set; HTML buttons default to centered text in browsers
+      }
+    }
+
+    // Center single-line button label vertically inside non-Auto-Layout button frames
+    const effectiveLineH =
+      typography?.lineHeightPx ??
+      (typography ? typography.fontSize * 1.2 : innerHeight);
+    const centeredY =
+      !childAutoLayout && isButton && innerHeight > effectiveLineH + 2
+        ? round2(layout.padding.top + (innerHeight - effectiveLineH) / 2)
+        : layout.padding.top;
+
+    convertedChildren.push({
+      id: `${raw.id}-label`,
+      type: 'TEXT',
+      name: cleanLabel.slice(0, 40),
+      x: layout.padding.left,
+      y: Math.max(0, centeredY),
+      width: innerWidth,
+      height: isButton && typography?.isSingleLine ? round2(Math.min(innerHeight, Math.max(effectiveLineH, typography.fontSize * 1.2))) : innerHeight,
+      reconstructionStrategy: 'EDITABLE',
+      fills:
+        styles.textClippedFills.length > 0
+          ? styles.textClippedFills
+          : typography
+            ? [{ type: 'SOLID', color: typography.color, visible: true }]
+            : [],
+      strokes: [],
+      effects: options.includeBordersAndShadows
+        ? parseTextShadows(raw.typography.textShadow ?? raw.visual.textShadow)
+        : [],
+      opacity: 1,
+      cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+      clipping: false,
+      layoutMode: 'NONE',
+      primaryAxisSizingMode: 'AUTO',
+      counterAxisSizingMode: 'AUTO',
+      padding: { top: 0, right: 0, bottom: 0, left: 0 },
+      itemSpacing: 0,
+      constraints: { horizontal: 'MIN', vertical: 'MIN' },
+      typography,
+      text: cleanLabel,
+      children: [],
+      metadata: {
+        sourceTag: '#text',
+      },
+    });
+  }
+
+  return {
+    id: raw.id,
+    type: 'FRAME',
+    name,
+    x: relX,
+    y: relY,
+    width: Math.max(1, width),
+    height: Math.max(1, height),
+    ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+    ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+    reconstructionStrategy: strategy,
+    fills: styles.fills,
+    strokes: styles.strokes,
+    effects: styles.effects,
+    opacity: styles.opacity,
+    cornerRadius: styles.cornerRadius,
+    clipping: isRoot ? true : styles.clipping,
+    layoutMode: layout.layoutMode,
+    primaryAxisSizingMode: layout.primaryAxisSizingMode,
+    counterAxisSizingMode: layout.counterAxisSizingMode,
+    ...(layout.primaryAxisAlignItems
+      ? { primaryAxisAlignItems: layout.primaryAxisAlignItems }
+      : {}),
+    ...(layout.counterAxisAlignItems
+      ? { counterAxisAlignItems: layout.counterAxisAlignItems }
+      : {}),
+    ...(layout.layoutWrap ? { layoutWrap: layout.layoutWrap } : {}),
+    ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+    padding: layout.padding,
+    itemSpacing: layout.itemSpacing,
+    ...(layout.counterAxisSpacing !== undefined
+      ? { counterAxisSpacing: layout.counterAxisSpacing }
+      : {}),
+    constraints: { horizontal: 'MIN', vertical: 'MIN' },
+    children: convertedChildren,
+    metadata: {
+      sourceTag: raw.tag,
+      sourceId: raw.elementId,
+      sourceClasses: raw.classNames,
+      role: raw.role,
+      href: options.captureLinksAndButtons ? raw.href : undefined,
+      isButton: options.captureLinksAndButtons ? isButton : undefined,
+      isLink: options.captureLinksAndButtons ? isLink : undefined,
+      isPseudo: raw.isPseudo,
+      isShadowHost: raw.isShadowHost,
+      positionMode: posMode,
+      ...(zIndex !== undefined ? { zIndex } : {}),
+      autoLayoutHint: layout.autoLayoutHint,
+      ...(layout.gridInfo ? { gridInfo: layout.gridInfo } : {}),
+      ...(Object.keys(styles.unsupportedCss).length > 0
+        ? { unsupportedCss: styles.unsupportedCss }
+        : {}),
+    },
+  };
+}
+
+function collectDesignStats(
+  root: DesignNode,
+  assets: Record<string, AssetManifestEntry>,
+  unsupportedElements: number,
+): DesignStats {
+  const stats: DesignStats = {
+    totalNodes: 0,
+    frameNodes: 0,
+    textNodes: 0,
+    imageNodes: 0,
+    vectorNodes: 0,
+    shapeNodes: 0,
+    autoLayoutFrames: 0,
+    unsupportedElements,
+    missingAssets: 0,
+    embeddedAssets: 0,
+  };
+
+  const walk = (node: DesignNode): void => {
+    stats.totalNodes += 1;
+    switch (node.type) {
+      case 'FRAME':
+      case 'GROUP':
+        stats.frameNodes += 1;
+        if (node.layoutMode !== 'NONE') stats.autoLayoutFrames += 1;
+        break;
+      case 'TEXT':
+        stats.textNodes += 1;
+        break;
+      case 'IMAGE':
+        stats.imageNodes += 1;
+        break;
+      case 'VECTOR':
+        stats.vectorNodes += 1;
+        break;
+      case 'RECTANGLE':
+      case 'ELLIPSE':
+      case 'LINE':
+        stats.shapeNodes += 1;
+        break;
+    }
+    for (const child of node.children) walk(child);
+  };
+
+  walk(root);
+
+  for (const asset of Object.values(assets)) {
+    if (asset.status === 'embedded' || asset.status === 'inline-svg') {
+      stats.embeddedAssets += 1;
+    } else {
+      stats.missingAssets += 1;
+    }
+  }
+
+  return stats;
+}
+
+/**
+ * Main conversion entry point: transforms a RawCaptureDocument into a standardized,
+ * optimized Web2FigmaDocument complete with rich text, stacking order, semantic numbering,
+ * and Visual Fidelity QualityReport.
+ */
+export function convertCaptureToDesign(capture: RawCaptureDocument): Web2FigmaDocument {
+  const warnings: CaptureWarning[] = [...capture.warnings];
+
+  const convertedRoot = convertRawNode(
+    capture.root,
+    capture.pageDimensions.originX,
+    capture.pageDimensions.originY,
+    false,
+    capture.options,
+    warnings,
+    true,
+    capture.assets,
+  );
+
+  const fallbackRoot: DesignNode = convertedRoot ?? {
+    id: 'root',
+    type: 'FRAME',
+    name: capture.title || 'Captured Page',
+    x: 0,
+    y: 0,
+    width: Math.max(1, capture.pageDimensions.width),
+    height: Math.max(1, capture.pageDimensions.height),
+    fills: [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 }, visible: true }],
+    strokes: [],
+    effects: [],
+    opacity: 1,
+    cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+    clipping: true,
+    layoutMode: 'NONE',
+    primaryAxisSizingMode: 'FIXED',
+    counterAxisSizingMode: 'FIXED',
+    padding: { top: 0, right: 0, bottom: 0, left: 0 },
+    itemSpacing: 0,
+    constraints: { horizontal: 'MIN', vertical: 'MIN' },
+    children: [],
+  };
+
+  const optimizedRoot = optimizeDesignTree(fallbackRoot, true);
+  assignRepeatedSiblingNames(optimizedRoot);
+  optimizedRoot.name = `${capture.title || capture.domain || 'Web Page'} (${Math.round(capture.viewport.width)}px)`;
+  if (optimizedRoot.fills.length === 0) {
+    optimizedRoot.fills = [{ type: 'SOLID', color: { r: 1, g: 1, b: 1, a: 1 }, visible: true }];
+  }
+
+  const assets: Record<string, AssetManifestEntry> = {};
+  for (const [id, rec] of Object.entries(capture.assets)) {
+    assets[id] = {
+      id: rec.id,
+      kind: rec.kind,
+      originalUrl: rec.originalUrl,
+      mimeType: rec.mimeType,
+      width: rec.width,
+      height: rec.height,
+      dataUri: rec.dataUri,
+      svgMarkup: rec.svgMarkup ? sanitizeSvgMarkup(rec.svgMarkup) : undefined,
+      zipPath: rec.zipPath,
+      byteLength: rec.byteLength,
+      status: rec.status,
+      ...(rec.lifecycleStatus ? { lifecycleStatus: rec.lifecycleStatus } : {}),
+      error: rec.error,
+    };
+  }
+
+  const stats = collectDesignStats(optimizedRoot, assets, capture.stats.unsupportedElements);
+
+  const doc: Web2FigmaDocument = {
+    schemaVersion: SCHEMA_VERSION,
+    metadata: {
+      schemaVersion: SCHEMA_VERSION,
+      generator: `Web2Figma Chrome Extension ${APP_VERSION}`,
+      capturedAt: capture.capturedAt,
+      url: capture.url,
+      domain: capture.domain,
+      title: capture.title,
+      mode: capture.mode,
+      captureState: capture.captureState ?? capture.options.captureState ?? 'current',
+      viewport: capture.viewport,
+      pageWidth: round2(capture.pageDimensions.width),
+      pageHeight: round2(capture.pageDimensions.height),
+      fontsDetected: capture.fontsDetected,
+      thumbnailDataUrl: capture.thumbnailDataUrl,
+    },
+    root: optimizedRoot,
+    assets,
+    stats,
+    warnings,
+  };
+
+  doc.qualityReport = buildQualityReport(capture, doc);
+  return doc;
+}

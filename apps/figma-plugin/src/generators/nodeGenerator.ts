@@ -1,0 +1,579 @@
+import type { DesignNode } from '@web2figma/shared-schema';
+import type { FontResolver } from '../assets/fontResolver.js';
+import type { FigmaImageStore } from '../assets/imageStore.js';
+import type {
+  FigmaImportOptions,
+  NodeImportErrorRecord,
+  TextWrappingMismatchRecord,
+} from '../messages.js';
+import {
+  applyBlendMode,
+  applyCornerRadius,
+  applyEffects,
+  applyRotation,
+  applyStrokes,
+  buildFigmaPaints,
+  toFigmaRGB,
+} from './paintApplier.js';
+
+export interface GenerationContext {
+  options: FigmaImportOptions;
+  fontResolver: FontResolver;
+  imageStore: FigmaImageStore;
+  totalNodes: number;
+  processed: number;
+  created: number;
+  failed: number;
+  warnings: string[];
+  importErrors: NodeImportErrorRecord[];
+  textWrappingMismatches: TextWrappingMismatchRecord[];
+  cancelled: boolean;
+  onProgress: (message: string) => void;
+}
+
+function clampDim(val: number): number {
+  if (!Number.isFinite(val)) return 1;
+  return Math.max(0.01, val);
+}
+
+function yieldBatch(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+function applyTextTransform(
+  text: string,
+  transform: 'ORIGINAL' | 'UPPER' | 'LOWER' | 'TITLE' | undefined,
+): string {
+  if (!transform || transform === 'ORIGINAL') return text;
+  if (transform === 'UPPER') return text.toUpperCase();
+  if (transform === 'LOWER') return text.toLowerCase();
+  if (transform === 'TITLE') {
+    return text.replace(/\b\w/g, (c) => c.toUpperCase());
+  }
+  return text;
+}
+
+function createMissingPlaceholder(
+  node: DesignNode,
+  label: string,
+  scale: number,
+): FrameNode {
+  const placeholder = figma.createFrame();
+  placeholder.name = `${node.name} (Missing Asset)`;
+  placeholder.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+  placeholder.fills = [{ type: 'SOLID', color: { r: 0.55, g: 0.58, b: 0.65 }, opacity: 0.16 }];
+  placeholder.strokes = [{ type: 'SOLID', color: { r: 0.55, g: 0.58, b: 0.65 }, opacity: 0.45 }];
+  placeholder.strokeWeight = 1;
+  placeholder.dashPattern = [4, 4];
+  placeholder.clipsContent = true;
+  applyCornerRadius(placeholder, node.cornerRadius, scale);
+
+  // Store original asset URL in plugin data for designer reference
+  if (node.imageAssetId) {
+    placeholder.setPluginData('web2figma_missing_asset_id', node.imageAssetId);
+  }
+  placeholder.setPluginData('web2figma_placeholder_note', label);
+  return placeholder;
+}
+
+async function createTextNode(
+  node: DesignNode,
+  ctx: GenerationContext,
+): Promise<TextNode> {
+  const scale = ctx.options.scale;
+  const textNode = figma.createText();
+  textNode.name = node.name || 'Text';
+  textNode.opacity = Math.max(0, Math.min(1, node.opacity));
+
+  const typo = node.typography;
+  const loadedFont = await ctx.fontResolver.resolveAndLoad(typo);
+  textNode.fontName = loadedFont;
+
+  const fontSize = Math.max(1, (typo?.fontSize ?? 16) * scale);
+  textNode.fontSize = fontSize;
+
+  const content = applyTextTransform(node.text ?? '', typo?.textTransform);
+  textNode.characters = content;
+
+  if (typo?.lineHeightPx && typo.lineHeightPx > 0) {
+    textNode.lineHeight = {
+      unit: 'PIXELS',
+      value: Math.max(1, typo.lineHeightPx * scale),
+    };
+  } else if (typo?.lineHeightPercent && typo.lineHeightPercent > 0) {
+    textNode.lineHeight = {
+      unit: 'PERCENT',
+      value: typo.lineHeightPercent,
+    };
+  }
+
+  if (typo && typo.letterSpacingPx !== 0) {
+    textNode.letterSpacing = {
+      unit: 'PIXELS',
+      value: typo.letterSpacingPx * scale,
+    };
+  }
+
+  if (typo?.textAlignHorizontal) {
+    textNode.textAlignHorizontal = typo.textAlignHorizontal;
+  }
+  if (typo?.textAlignVertical) {
+    textNode.textAlignVertical = typo.textAlignVertical;
+  }
+  if (typo?.paragraphSpacingPx && typo.paragraphSpacingPx > 0) {
+    textNode.paragraphSpacing = typo.paragraphSpacingPx * scale;
+  }
+  if (typo?.paragraphIndentPx && typo.paragraphIndentPx > 0) {
+    textNode.paragraphIndent = typo.paragraphIndentPx * scale;
+  }
+
+  if (typo?.textDecoration === 'UNDERLINE') {
+    textNode.textDecoration = 'UNDERLINE';
+  } else if (typo?.textDecoration === 'STRIKETHROUGH') {
+    textNode.textDecoration = 'STRIKETHROUGH';
+  }
+
+  // CRITICAL FIX (background-clip: text): If node.fills contains a gradient (or image) fill,
+  // apply it directly to TextNode.fills instead of overwriting it with solid typo.color!
+  const hasGradientTextFill = node.fills.some(
+    (f) => f.type === 'GRADIENT_LINEAR' || f.type === 'GRADIENT_RADIAL',
+  );
+  if (hasGradientTextFill) {
+    const paints = buildFigmaPaints(node.fills, ctx.imageStore);
+    if (paints.length > 0) textNode.fills = paints;
+  } else if (typo?.color) {
+    textNode.fills = [
+      {
+        type: 'SOLID',
+        color: toFigmaRGB(typo.color),
+        opacity: Math.max(0, Math.min(1, typo.color.a)),
+      },
+    ];
+  } else if (node.fills.length > 0) {
+    const paints = buildFigmaPaints(node.fills, ctx.imageStore);
+    if (paints.length > 0) textNode.fills = paints;
+  }
+
+  // Apply rich-text inline runs (bold/italic/colored/link spans inside a single editable TextNode)
+  if (node.textRuns && node.textRuns.length > 0 && content.length > 0) {
+    for (const run of node.textRuns) {
+      const start = Math.max(0, Math.min(content.length, run.start));
+      const end = Math.max(start, Math.min(content.length, run.end));
+      if (start >= end) continue;
+
+      const runFont = await ctx.fontResolver.resolveAndLoad(run.typography);
+      textNode.setRangeFontName(start, end, runFont);
+      textNode.setRangeFontSize(start, end, Math.max(1, run.typography.fontSize * scale));
+      textNode.setRangeFills(start, end, [
+        {
+          type: 'SOLID',
+          color: toFigmaRGB(run.typography.color),
+          opacity: Math.max(0, Math.min(1, run.typography.color.a)),
+        },
+      ]);
+      if (run.typography.textDecoration === 'UNDERLINE') {
+        textNode.setRangeTextDecoration(start, end, 'UNDERLINE');
+      } else if (run.typography.textDecoration === 'STRIKETHROUGH') {
+        textNode.setRangeTextDecoration(start, end, 'STRIKETHROUGH');
+      }
+      if (run.typography.letterSpacingPx !== 0) {
+        textNode.setRangeLetterSpacing(start, end, {
+          unit: 'PIXELS',
+          value: run.typography.letterSpacingPx * scale,
+        });
+      }
+      if (run.href && /^https?:\/\//i.test(run.href)) {
+        try {
+          textNode.setRangeHyperlink(start, end, { type: 'URL', value: run.href });
+        } catch {
+          // Ignore invalid hyperlink targets gracefully
+        }
+      }
+    }
+  }
+
+  applyEffects(textNode, node.effects, scale);
+  applyBlendMode(textNode, node.blendMode);
+  applyRotation(textNode, node.rotation);
+
+  const targetW = clampDim(node.width * scale);
+  const targetH = clampDim(node.height * scale);
+  const effectiveLineHeight =
+    (typo?.lineHeightPx ? typo.lineHeightPx * scale : undefined) ??
+    (typo?.lineHeightPercent ? (typo.lineHeightPercent / 100) * fontSize : undefined) ??
+    fontSize * 1.25;
+
+  // CRITICAL FIX (P1-TXT-1): Determine single-line vs multi-line accurately!
+  // Single-line text (button labels, nav links, badges, short headings) uses WIDTH_AND_HEIGHT
+  // so Chrome-vs-Figma subpixel font metric deltas NEVER cause accidental 2-line wrapping.
+  const isSingleLine =
+    !content.includes('\n') &&
+    (typo?.isSingleLine === true ||
+      typo?.expectedLineCount === 1 ||
+      typo?.whiteSpace === 'nowrap' ||
+      (typo?.expectedLineCount === undefined && targetH <= effectiveLineHeight * 1.48));
+
+  if (isSingleLine) {
+    textNode.textAutoResize = 'WIDTH_AND_HEIGHT';
+  } else {
+    // Multi-line paragraph: keep browser width + 2px subpixel safety cushion so orphan word wraps don't occur
+    textNode.textAutoResize = 'HEIGHT';
+    textNode.resize(Math.max(targetW + 2 * scale, fontSize * 0.75), targetH);
+  }
+
+  // Text fidelity diagnostic: compare expected browser lines vs actual Figma rendered lines
+  const expectedLines = typo?.expectedLineCount ?? (isSingleLine ? 1 : Math.max(1, Math.round(targetH / Math.max(1, effectiveLineHeight))));
+  const measuredFigmaH = textNode.height;
+  if (Number.isFinite(measuredFigmaH) && measuredFigmaH > 0 && effectiveLineHeight > 0) {
+    const actualLines = Math.max(1, Math.round(measuredFigmaH / effectiveLineHeight));
+    if (actualLines > expectedLines && expectedLines === 1 && !isSingleLine) {
+      ctx.textWrappingMismatches.push({
+        nodeId: node.id,
+        nodeName: node.name,
+        expectedLines,
+        actualLines,
+        fontUsed: `${loadedFont.family} (${loadedFont.style})`,
+      });
+    }
+  }
+
+  return textNode;
+}
+
+function createImageNode(node: DesignNode, ctx: GenerationContext): SceneNode {
+  const scale = ctx.options.scale;
+
+  // Safety net: if an IMAGE node's asset resolved to SVG (e.g. external .svg <img> or legacy v1.0/v1.1 export),
+  // render it as crisp Figma vectors instead of a missing-asset placeholder!
+  const svgFallback = node.imageAssetId
+    ? ctx.imageStore.getSvgMarkup(node.imageAssetId)
+    : undefined;
+  if (svgFallback) {
+    try {
+      const svgFrame = figma.createNodeFromSvg(svgFallback);
+      svgFrame.name = node.name || 'Vector';
+      svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
+      svgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+      applyEffects(svgFrame, node.effects, scale);
+      applyBlendMode(svgFrame, node.blendMode);
+      applyRotation(svgFrame, node.rotation);
+      return svgFrame;
+    } catch {
+      // Continue to raster/placeholder handling
+    }
+  }
+
+  const paints = buildFigmaPaints(node.fills, ctx.imageStore, node.width, node.height);
+  const hasImageFill = paints.some((p) => p.type === 'IMAGE');
+
+  if (!hasImageFill && ctx.options.createMissingImagePlaceholders) {
+    return createMissingPlaceholder(node, 'Missing or CORS-blocked image', scale);
+  }
+
+  const rect = figma.createRectangle();
+  rect.name = node.name || 'Image';
+  rect.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+  rect.opacity = Math.max(0, Math.min(1, node.opacity));
+  rect.fills =
+    paints.length > 0
+      ? paints
+      : [{ type: 'SOLID', color: { r: 0.92, g: 0.94, b: 0.96 }, opacity: 1 }];
+
+  applyStrokes(rect, node.strokes, scale);
+  applyEffects(rect, node.effects, scale);
+  applyBlendMode(rect, node.blendMode);
+  applyRotation(rect, node.rotation);
+  applyCornerRadius(rect, node.cornerRadius, scale);
+  return rect;
+}
+
+function createVectorNode(node: DesignNode, ctx: GenerationContext): SceneNode {
+  const scale = ctx.options.scale;
+  const svgMarkup = ctx.imageStore.getSvgMarkup(node.svgAssetId, node.svgMarkup);
+
+  if (svgMarkup) {
+    try {
+      const svgFrame = figma.createNodeFromSvg(svgMarkup);
+      svgFrame.name = node.name || 'Vector';
+      svgFrame.opacity = Math.max(0, Math.min(1, node.opacity));
+      svgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+      applyEffects(svgFrame, node.effects, scale);
+      applyBlendMode(svgFrame, node.blendMode);
+      applyRotation(svgFrame, node.rotation);
+      return svgFrame;
+    } catch (err) {
+      ctx.warnings.push(
+        `SVG "${node.name}" could not be parsed by Figma (${err instanceof Error ? err.message : 'invalid SVG'}); used vector placeholder.`,
+      );
+    }
+  }
+
+  return createMissingPlaceholder(node, 'Unsupported SVG fallback', scale);
+}
+
+function createRectangleNode(node: DesignNode, ctx: GenerationContext): RectangleNode {
+  const scale = ctx.options.scale;
+  const rect = figma.createRectangle();
+  rect.name = node.name || 'Rectangle';
+  rect.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+  rect.opacity = Math.max(0, Math.min(1, node.opacity));
+  rect.fills = buildFigmaPaints(node.fills, ctx.imageStore);
+  applyStrokes(rect, node.strokes, scale);
+  applyEffects(rect, node.effects, scale);
+  applyBlendMode(rect, node.blendMode);
+  applyRotation(rect, node.rotation);
+  applyCornerRadius(rect, node.cornerRadius, scale);
+  return rect;
+}
+
+function createEllipseNode(node: DesignNode, ctx: GenerationContext): EllipseNode {
+  const scale = ctx.options.scale;
+  const ellipse = figma.createEllipse();
+  ellipse.name = node.name || 'Circle';
+  ellipse.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+  ellipse.opacity = Math.max(0, Math.min(1, node.opacity));
+  ellipse.fills = buildFigmaPaints(node.fills, ctx.imageStore);
+  if (node.strokes[0]) {
+    const first = node.strokes[0];
+    ellipse.strokes = [
+      {
+        type: 'SOLID',
+        color: toFigmaRGB(first.color),
+        opacity: Math.max(0, Math.min(1, first.color.a)),
+      },
+    ];
+    ellipse.strokeWeight = Math.max(0.5, first.weight * scale);
+    ellipse.strokeAlign = first.align;
+  }
+  applyEffects(ellipse, node.effects, scale);
+  applyBlendMode(ellipse, node.blendMode);
+  applyRotation(ellipse, node.rotation);
+  return ellipse;
+}
+
+function createLineNode(node: DesignNode, ctx: GenerationContext): SceneNode {
+  const scale = ctx.options.scale;
+  if (node.height <= 2) {
+    const line = figma.createLine();
+    line.name = node.name || 'Divider';
+    line.resize(clampDim(node.width * scale), 0);
+    line.opacity = Math.max(0, Math.min(1, node.opacity));
+    const firstStroke = node.strokes[0];
+    if (firstStroke) {
+      line.strokes = [
+        {
+          type: 'SOLID',
+          color: toFigmaRGB(firstStroke.color),
+          opacity: Math.max(0, Math.min(1, firstStroke.color.a)),
+        },
+      ];
+      line.strokeWeight = Math.max(1, firstStroke.weight * scale);
+    } else {
+      line.strokes = [{ type: 'SOLID', color: { r: 0.85, g: 0.87, b: 0.9 }, opacity: 1 }];
+      line.strokeWeight = Math.max(1, scale);
+    }
+    return line;
+  }
+
+  return createRectangleNode(node, ctx);
+}
+
+function positionChildInsideParent(
+  childScene: SceneNode,
+  childSchema: DesignNode,
+  parentAutoLayout: boolean,
+  scale: number,
+): void {
+  let targetX = childSchema.x * scale;
+  const targetY = childSchema.y * scale;
+
+  // When a single-line TEXT node auto-sized via WIDTH_AND_HEIGHT, preserve its horizontal alignment
+  // (center or right) relative to its original browser box width!
+  if (
+    !parentAutoLayout &&
+    childSchema.type === 'TEXT' &&
+    childScene.type === 'TEXT' &&
+    childScene.textAutoResize === 'WIDTH_AND_HEIGHT'
+  ) {
+    const origW = childSchema.width * scale;
+    const actualW = childScene.width;
+    const align = childSchema.typography?.textAlignHorizontal;
+    if (align === 'CENTER' && Number.isFinite(actualW) && origW > actualW) {
+      targetX += (origW - actualW) / 2;
+    } else if (align === 'RIGHT' && Number.isFinite(actualW) && origW > actualW) {
+      targetX += origW - actualW;
+    }
+  }
+
+  if (parentAutoLayout) {
+    if (childSchema.layoutPositioning === 'ABSOLUTE' && 'layoutPositioning' in childScene) {
+      childScene.layoutPositioning = 'ABSOLUTE';
+      childScene.x = targetX;
+      childScene.y = targetY;
+    }
+  } else {
+    childScene.x = targetX;
+    childScene.y = targetY;
+  }
+}
+
+/**
+ * Recursively generates editable Figma nodes from a Web2Figma DesignNode tree.
+ */
+export async function generateFigmaNode(
+  node: DesignNode,
+  parent: BaseNode & ChildrenMixin,
+  parentAutoLayout: boolean,
+  ctx: GenerationContext,
+  isRoot = false,
+): Promise<SceneNode | null> {
+  if (ctx.cancelled) return null;
+
+  ctx.processed += 1;
+  if (ctx.processed % 25 === 0) {
+    ctx.onProgress(`Building Figma layers (${ctx.processed}/${ctx.totalNodes})...`);
+    await yieldBatch();
+  }
+
+  const scale = ctx.options.scale;
+
+  try {
+    if (node.type === 'TEXT') {
+      const textNode = await createTextNode(node, ctx);
+      parent.appendChild(textNode);
+      positionChildInsideParent(textNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return textNode;
+    }
+
+    if (node.type === 'IMAGE') {
+      const imgNode = createImageNode(node, ctx);
+      parent.appendChild(imgNode);
+      positionChildInsideParent(imgNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return imgNode;
+    }
+
+    if (node.type === 'VECTOR') {
+      const vecNode = createVectorNode(node, ctx);
+      parent.appendChild(vecNode);
+      positionChildInsideParent(vecNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return vecNode;
+    }
+
+    if (node.type === 'RECTANGLE') {
+      const rectNode = createRectangleNode(node, ctx);
+      parent.appendChild(rectNode);
+      positionChildInsideParent(rectNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return rectNode;
+    }
+
+    if (node.type === 'ELLIPSE') {
+      const ellipseNode = createEllipseNode(node, ctx);
+      parent.appendChild(ellipseNode);
+      positionChildInsideParent(ellipseNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return ellipseNode;
+    }
+
+    if (node.type === 'LINE') {
+      const lineNode = createLineNode(node, ctx);
+      parent.appendChild(lineNode);
+      positionChildInsideParent(lineNode, node, parentAutoLayout, scale);
+      ctx.created += 1;
+      return lineNode;
+    }
+
+    // FRAME or GROUP
+    const frame = figma.createFrame();
+    frame.name = node.name || 'Frame';
+    frame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+    frame.opacity = Math.max(0, Math.min(1, node.opacity));
+    frame.clipsContent = node.clipping;
+    frame.fills = buildFigmaPaints(node.fills, ctx.imageStore);
+    applyStrokes(frame, node.strokes, scale);
+    applyEffects(frame, node.effects, scale);
+    applyBlendMode(frame, node.blendMode);
+    applyRotation(frame, node.rotation);
+    applyCornerRadius(frame, node.cornerRadius, scale);
+
+    // Apply Auto Layout when enabled and detected by the converter
+    const useAutoLayout =
+      !isRoot &&
+      ctx.options.applyAutoLayout &&
+      (node.layoutMode === 'HORIZONTAL' || node.layoutMode === 'VERTICAL') &&
+      node.children.length > 0;
+
+    if (useAutoLayout) {
+      frame.layoutMode = node.layoutMode;
+      frame.primaryAxisSizingMode = 'FIXED';
+      frame.counterAxisSizingMode = 'FIXED';
+      frame.paddingTop = Math.max(0, node.padding.top * scale);
+      frame.paddingRight = Math.max(0, node.padding.right * scale);
+      frame.paddingBottom = Math.max(0, node.padding.bottom * scale);
+      frame.paddingLeft = Math.max(0, node.padding.left * scale);
+      frame.itemSpacing = Math.max(0, node.itemSpacing * scale);
+
+      if (node.primaryAxisAlignItems) {
+        frame.primaryAxisAlignItems = node.primaryAxisAlignItems;
+      }
+      if (node.counterAxisAlignItems) {
+        frame.counterAxisAlignItems = node.counterAxisAlignItems;
+      }
+      if (node.layoutWrap === 'WRAP' && node.layoutMode === 'HORIZONTAL') {
+        frame.layoutWrap = 'WRAP';
+        if (node.counterAxisSpacing !== undefined) {
+          frame.counterAxisSpacing = Math.max(0, node.counterAxisSpacing * scale);
+        }
+      }
+    }
+
+    // Append frame to parent BEFORE positioning it inside a parent auto-layout
+    parent.appendChild(frame);
+    if (!isRoot) {
+      positionChildInsideParent(frame, node, parentAutoLayout, scale);
+    }
+
+    // Preserve useful semantic metadata on the Figma node
+    if (node.metadata?.href) {
+      frame.setPluginData('web2figma_href', node.metadata.href);
+    }
+    if (node.metadata?.sourceTag) {
+      frame.setPluginData('web2figma_tag', node.metadata.sourceTag);
+    }
+
+    ctx.created += 1;
+
+    // Generate children
+    const createdChildren: SceneNode[] = [];
+    for (const child of node.children) {
+      if (ctx.cancelled) break;
+      const createdChild = await generateFigmaNode(child, frame, useAutoLayout, ctx, false);
+      if (createdChild) createdChildren.push(createdChild);
+    }
+
+    // If explicitly typed GROUP and has children, group them inside parent
+    if (node.type === 'GROUP' && createdChildren.length > 0 && !isRoot) {
+      const grp = figma.group(createdChildren, parent);
+      grp.name = node.name || 'Group';
+      frame.remove();
+      return grp;
+    }
+
+    return frame;
+  } catch (err) {
+    const reason = err instanceof Error ? err.message : String(err);
+    ctx.failed += 1;
+    ctx.warnings.push(`Failed to create ${node.type} "${node.name}": ${reason}`);
+    ctx.importErrors.push({
+      nodeId: node.id,
+      nodeName: node.name,
+      nodeType: node.type,
+      assetId: node.imageAssetId ?? node.svgAssetId,
+      reason,
+    });
+    return null;
+  }
+}

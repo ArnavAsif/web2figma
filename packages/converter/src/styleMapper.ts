@@ -1,0 +1,448 @@
+import type {
+  CaptureOptions,
+  CaptureWarning,
+  CornerRadius,
+  Effect,
+  FigmaBlendMode,
+  Paint,
+  RawElementNode,
+  Stroke,
+} from '@web2figma/shared-schema';
+import {
+  isVisibleColor,
+  parseCssBackgroundLayers,
+  parseCssColor,
+  splitTopLevelCommas,
+} from './colorParser.js';
+
+export interface MappedStyles {
+  fills: Paint[];
+  /** Fills clipped to text via `background-clip: text` (applied to Figma TextNode.fills, NEVER the container box!) */
+  textClippedFills: Paint[];
+  strokes: Stroke[];
+  effects: Effect[];
+  cornerRadius: CornerRadius;
+  clipping: boolean;
+  opacity: number;
+  rotation: number;
+  blendMode: FigmaBlendMode;
+  unsupportedCss: Record<string, string>;
+}
+
+function mapBackgroundScaleMode(
+  bgSize: string,
+  bgRepeat: string,
+): 'FILL' | 'FIT' | 'CROP' | 'TILE' {
+  const size = bgSize.toLowerCase().trim();
+  const repeat = bgRepeat.toLowerCase().trim();
+  if (size === 'contain') return 'FIT';
+  if (size === 'cover') return 'FILL';
+  if (repeat === 'repeat' || repeat === 'repeat-x' || repeat === 'repeat-y') {
+    return 'TILE';
+  }
+  return 'FILL';
+}
+
+export function mapObjectFitToScaleMode(
+  objectFit: string | undefined,
+): 'FILL' | 'FIT' | 'CROP' | 'TILE' {
+  switch ((objectFit ?? '').toLowerCase().trim()) {
+    case 'contain':
+    case 'scale-down':
+      return 'FIT';
+    case 'cover':
+      return 'FILL';
+    case 'none':
+      return 'CROP';
+    default:
+      return 'FILL';
+  }
+}
+
+export function mapBlendMode(rawBlendMode: string | undefined): FigmaBlendMode {
+  switch ((rawBlendMode ?? '').toLowerCase().trim()) {
+    case 'darken':
+      return 'DARKEN';
+    case 'multiply':
+      return 'MULTIPLY';
+    case 'color-burn':
+      return 'COLOR_BURN';
+    case 'lighten':
+      return 'LIGHTEN';
+    case 'screen':
+      return 'SCREEN';
+    case 'color-dodge':
+      return 'COLOR_DODGE';
+    case 'overlay':
+      return 'OVERLAY';
+    case 'soft-light':
+      return 'SOFT_LIGHT';
+    case 'hard-light':
+      return 'HARD_LIGHT';
+    case 'difference':
+      return 'DIFFERENCE';
+    case 'exclusion':
+      return 'EXCLUSION';
+    case 'hue':
+      return 'HUE';
+    case 'saturation':
+      return 'SATURATION';
+    case 'color':
+      return 'COLOR';
+    case 'luminosity':
+      return 'LUMINOSITY';
+    default:
+      return 'PASS_THROUGH';
+  }
+}
+
+/**
+ * Decomposes a CSS 2D transform `matrix(a, b, c, d, tx, ty)` into a clockwise rotation angle in degrees.
+ * Flags 3D transforms or non-uniform skews as unsupported CSS for transparent reporting.
+ */
+export function extractTransformRotation(transform: string | undefined): {
+  rotationDeg: number;
+  unsupported?: string;
+} {
+  if (!transform || transform === 'none') {
+    return { rotationDeg: 0 };
+  }
+
+  const trimmed = transform.trim();
+  if (trimmed.startsWith('matrix3d(')) {
+    return { rotationDeg: 0, unsupported: trimmed };
+  }
+
+  const m2d = /^matrix\(\s*([^)]+)\s*\)$/i.exec(trimmed);
+  if (m2d && m2d[1]) {
+    const nums = m2d[1].split(',').map((n) => parseFloat(n.trim()));
+    if (nums.length === 6 && nums.every(Number.isFinite)) {
+      const [a, b, c, d] = nums as [number, number, number, number, number, number];
+      const angleRad = Math.atan2(b, a);
+      const deg = Number(((angleRad * 180) / Math.PI).toFixed(2));
+      // Check for skew (columns not orthogonal: dot product != 0)
+      const dot = Math.abs(a * c + b * d);
+      const isSkewed = dot > 0.05;
+      return {
+        rotationDeg: Math.abs(deg) < 0.05 ? 0 : deg,
+        ...(isSkewed ? { unsupported: trimmed } : {}),
+      };
+    }
+  }
+
+  // Handle raw rotate(Ndeg) in unit tests or non-computed styles
+  const rotMatch = /rotate\(\s*(-?[\d.]+)deg\s*\)/i.exec(trimmed);
+  if (rotMatch && rotMatch[1]) {
+    const deg = parseFloat(rotMatch[1]);
+    if (Number.isFinite(deg)) {
+      return { rotationDeg: Number(deg.toFixed(2)) };
+    }
+  }
+
+  return { rotationDeg: 0 };
+}
+
+/**
+ * Parses a single CSS box-shadow or text-shadow token into a Figma DROP_SHADOW or INNER_SHADOW effect.
+ */
+function parseSingleShadow(rawShadow: string, allowSpread: boolean): Effect | null {
+  const trimmed = rawShadow.trim();
+  if (!trimmed || trimmed === 'none') return null;
+
+  let working = trimmed;
+  let isInset = false;
+
+  if (allowSpread && /\binset\b/i.test(working)) {
+    isInset = true;
+    working = working.replace(/\binset\b/gi, '').trim();
+  }
+
+  // Extract functional color (rgb/rgba/hsl/hsla/oklab/oklch/color) first if present
+  let colorStr: string | undefined;
+  const funcColorMatch =
+    /(rgba?\([^)]+\)|hsla?\([^)]+\)|oklab\([^)]+\)|oklch\([^)]+\)|color\([^)]+\))/i.exec(working);
+  if (funcColorMatch && funcColorMatch[1]) {
+    colorStr = funcColorMatch[1];
+    working = working.replace(funcColorMatch[1], '').trim();
+  }
+
+  const tokens = working.split(/\s+/).filter(Boolean);
+  const lengths: number[] = [];
+
+  for (const tok of tokens) {
+    if (/^-?[\d.]+(px|rem|em)?$/i.test(tok)) {
+      const val = parseFloat(tok);
+      if (Number.isFinite(val)) lengths.push(val);
+    } else if (!colorStr) {
+      colorStr = tok;
+    }
+  }
+
+  if (lengths.length < 2) return null;
+
+  const offsetX = lengths[0] ?? 0;
+  const offsetY = lengths[1] ?? 0;
+  const blur = Math.max(0, lengths[2] ?? 0);
+  const spread = allowSpread ? (lengths[3] ?? 0) : 0;
+
+  const parsedColor = parseCssColor(colorStr) ?? { r: 0, g: 0, b: 0, a: 0.25 };
+  if (parsedColor.a <= 0.001) return null;
+
+  return {
+    type: isInset ? 'INNER_SHADOW' : 'DROP_SHADOW',
+    visible: true,
+    color: parsedColor,
+    offset: { x: offsetX, y: offsetY },
+    radius: blur,
+    spread,
+  };
+}
+
+export function parseBoxShadows(boxShadow: string | undefined): Effect[] {
+  if (!boxShadow || boxShadow === 'none') return [];
+  const effects: Effect[] = [];
+  for (const part of splitTopLevelCommas(boxShadow)) {
+    const parsed = parseSingleShadow(part, true);
+    if (parsed) effects.push(parsed);
+  }
+  return effects;
+}
+
+export function parseTextShadows(textShadow: string | undefined): Effect[] {
+  if (!textShadow || textShadow === 'none') return [];
+  const effects: Effect[] = [];
+  for (const part of splitTopLevelCommas(textShadow)) {
+    const parsed = parseSingleShadow(part, false);
+    if (parsed) effects.push(parsed);
+  }
+  return effects;
+}
+
+function mapBorderStrokes(raw: RawElementNode, options: CaptureOptions): Stroke[] {
+  if (!options.includeBordersAndShadows) return [];
+
+  const { borderTop, borderRight, borderBottom, borderLeft } = raw.visual;
+  const sides = [borderTop, borderRight, borderBottom, borderLeft];
+  const visibleSides = sides.filter(
+    (s) =>
+      s.width > 0 &&
+      s.style !== 'none' &&
+      s.style !== 'hidden' &&
+      isVisibleColor(parseCssColor(s.color)),
+  );
+
+  if (visibleSides.length === 0) return [];
+
+  const primary = visibleSides[0]!;
+  const color = parseCssColor(primary.color);
+  if (!isVisibleColor(color)) return [];
+
+  const tw = borderTop.style !== 'none' && borderTop.style !== 'hidden' ? borderTop.width : 0;
+  const rw = borderRight.style !== 'none' && borderRight.style !== 'hidden' ? borderRight.width : 0;
+  const bw =
+    borderBottom.style !== 'none' && borderBottom.style !== 'hidden' ? borderBottom.width : 0;
+  const lw = borderLeft.style !== 'none' && borderLeft.style !== 'hidden' ? borderLeft.width : 0;
+
+  const uniform = tw === rw && rw === bw && bw === lw;
+  const maxWeight = Math.max(tw, rw, bw, lw);
+
+  const styleLower = primary.style.toLowerCase();
+  let strokeStyle: 'SOLID' | 'DASHED' | 'DOTTED' = 'SOLID';
+  let dashPattern: number[] | undefined;
+  if (styleLower === 'dashed') {
+    strokeStyle = 'DASHED';
+    dashPattern = [Math.max(4, maxWeight * 3), Math.max(3, maxWeight * 2)];
+  } else if (styleLower === 'dotted') {
+    strokeStyle = 'DOTTED';
+    dashPattern = [Math.max(1, maxWeight), Math.max(2, maxWeight * 2)];
+  }
+
+  return [
+    {
+      color,
+      weight: uniform ? tw : maxWeight,
+      ...(uniform
+        ? {}
+        : {
+            topWeight: tw,
+            rightWeight: rw,
+            bottomWeight: bw,
+            leftWeight: lw,
+          }),
+      align: 'INSIDE',
+      style: strokeStyle,
+      ...(dashPattern ? { dashPattern } : {}),
+    },
+  ];
+}
+
+/**
+ * Maps CSS visual properties into Figma fills (solid + stacked gradients + stacked background images),
+ * strokes, effects (box-shadows + blur + backdrop-filter BACKGROUND_BLUR), corner radii,
+ * clipping, blendMode, rotation, and unsupported CSS metadata.
+ */
+export function mapVisualStyles(
+  raw: RawElementNode,
+  options: CaptureOptions,
+  warnings: CaptureWarning[],
+): MappedStyles {
+  const fills: Paint[] = [];
+  const textClippedFills: Paint[] = [];
+  const unsupportedCss: Record<string, string> = {};
+
+  const bgClipNorm = (raw.visual.backgroundClip ?? '').trim().toLowerCase();
+  const textFillNorm = (raw.typography.webkitTextFillColor ?? '').trim().toLowerCase();
+  const isTextClip =
+    bgClipNorm.includes('text') ||
+    ((textFillNorm === 'transparent' || textFillNorm === 'rgba(0, 0, 0, 0)') &&
+      raw.visual.backgroundImage.toLowerCase().includes('gradient'));
+  const fillTarget = isTextClip ? textClippedFills : fills;
+
+  // 1. Solid background color sits at the bottom of the fill stack
+  if (options.extractColors) {
+    const bgColor = parseCssColor(raw.visual.backgroundColor);
+    if (isVisibleColor(bgColor)) {
+      fillTarget.push({
+        type: 'SOLID',
+        color: bgColor,
+        visible: true,
+      });
+    }
+  }
+
+  // 2. Multi-layer CSS background-image stack (gradients + multiple background images in exact paint order)
+  const bgLayers = parseCssBackgroundLayers(raw.visual.backgroundImage);
+  const bgAssetIds = raw.backgroundAssetIds ?? (raw.backgroundAssetId ? [raw.backgroundAssetId] : []);
+  const bgSizes = splitTopLevelCommas(raw.visual.backgroundSize || 'auto');
+  const bgRepeats = splitTopLevelCommas(raw.visual.backgroundRepeat || 'repeat');
+  let addedAnyBgImage = false;
+
+  for (const layer of bgLayers) {
+    if (layer.kind === 'gradient' && options.extractColors) {
+      fillTarget.push(layer.paint);
+    } else if (layer.kind === 'url' && options.includeBackgroundImages) {
+      const assetId = bgAssetIds[layer.urlIndex] ?? (layer.urlIndex === 0 ? raw.backgroundAssetId : undefined);
+      if (assetId) {
+        const sizeVal = bgSizes[layer.urlIndex] ?? bgSizes[0] ?? 'auto';
+        const repeatVal = bgRepeats[layer.urlIndex] ?? bgRepeats[0] ?? 'repeat';
+        fillTarget.push({
+          type: 'IMAGE',
+          imageAssetId: assetId,
+          scaleMode: mapBackgroundScaleMode(sizeVal, repeatVal),
+          visible: true,
+        });
+        addedAnyBgImage = true;
+      }
+    }
+  }
+
+  // Fallback for raw captures that attached backgroundAssetId without full CSS url() string
+  if (options.includeBackgroundImages && !addedAnyBgImage && raw.backgroundAssetId) {
+    fillTarget.push({
+      type: 'IMAGE',
+      imageAssetId: raw.backgroundAssetId,
+      scaleMode: mapBackgroundScaleMode(raw.visual.backgroundSize, raw.visual.backgroundRepeat),
+      visible: true,
+    });
+  }
+
+  // 3. Strokes (borders)
+  const strokes = mapBorderStrokes(raw, options);
+
+  // 4. Effects (box-shadows + filter blur + backdrop-filter BACKGROUND_BLUR)
+  const effects: Effect[] = [];
+  if (options.includeBordersAndShadows) {
+    effects.push(...parseBoxShadows(raw.visual.boxShadow));
+  }
+
+  if (raw.visual.filter && raw.visual.filter !== 'none') {
+    const blurMatch = /blur\(([\d.]+)px\)/i.exec(raw.visual.filter);
+    if (blurMatch && blurMatch[1]) {
+      const radius = parseFloat(blurMatch[1]);
+      if (Number.isFinite(radius) && radius > 0) {
+        effects.push({
+          type: 'LAYER_BLUR',
+          visible: true,
+          radius,
+        });
+      }
+    }
+    // Check if non-blur CSS filters exist (note: color filters on <img> are baked cleanly into the rasterized PNG!)
+    const strippedBlur = raw.visual.filter.replace(/blur\([^)]+\)/gi, '').trim();
+    if (strippedBlur.length > 0 && raw.tag.toLowerCase() !== 'img') {
+      unsupportedCss.filter = raw.visual.filter;
+    }
+  }
+
+  if (raw.visual.backdropFilter && raw.visual.backdropFilter !== 'none') {
+    const bgBlurMatch = /blur\(([\d.]+)px\)/i.exec(raw.visual.backdropFilter);
+    if (bgBlurMatch && bgBlurMatch[1]) {
+      const radius = parseFloat(bgBlurMatch[1]);
+      if (Number.isFinite(radius) && radius > 0) {
+        effects.push({
+          type: 'BACKGROUND_BLUR',
+          visible: true,
+          radius,
+        });
+      }
+    }
+    const strippedBackdrop = raw.visual.backdropFilter.replace(/blur\([^)]+\)/gi, '').trim();
+    if (strippedBackdrop.length > 0) {
+      unsupportedCss.backdropFilter = raw.visual.backdropFilter;
+    }
+  }
+
+  if (raw.visual.clipPath && raw.visual.clipPath !== 'none') {
+    unsupportedCss.clipPath = raw.visual.clipPath;
+    warnings.push({
+      code: 'UNSUPPORTED_CSS',
+      nodeId: raw.id,
+      message: `CSS clip-path ("${raw.visual.clipPath}") cannot be mapped 1:1; approximated with bounding box.`,
+    });
+  }
+
+  // 5. Transform rotation decomposition
+  const transformInfo = extractTransformRotation(raw.geometry.transform);
+  if (transformInfo.unsupported) {
+    unsupportedCss.transform = transformInfo.unsupported;
+  }
+
+  // 6. Corner radius clamped safely to element dimensions
+  const maxR = Math.max(0, Math.min(raw.geometry.width, raw.geometry.height) / 2);
+  const cornerRadius: CornerRadius = {
+    topLeft: Math.min(maxR, Math.max(0, raw.visual.borderRadius.topLeft || 0)),
+    topRight: Math.min(maxR, Math.max(0, raw.visual.borderRadius.topRight || 0)),
+    bottomRight: Math.min(maxR, Math.max(0, raw.visual.borderRadius.bottomRight || 0)),
+    bottomLeft: Math.min(maxR, Math.max(0, raw.visual.borderRadius.bottomLeft || 0)),
+  };
+
+  // 7. Clipping
+  const ox = raw.visual.overflowX.toLowerCase();
+  const oy = raw.visual.overflowY.toLowerCase();
+  const clipping =
+    ox === 'hidden' ||
+    ox === 'clip' ||
+    ox === 'scroll' ||
+    ox === 'auto' ||
+    oy === 'hidden' ||
+    oy === 'clip' ||
+    oy === 'scroll' ||
+    oy === 'auto';
+
+  const opacity = Number.isFinite(raw.visual.opacity)
+    ? Math.max(0, Math.min(1, raw.visual.opacity))
+    : 1;
+
+  return {
+    fills,
+    textClippedFills,
+    strokes,
+    effects,
+    cornerRadius,
+    clipping,
+    opacity,
+    rotation: transformInfo.rotationDeg,
+    blendMode: mapBlendMode(raw.visual.mixBlendMode),
+    unsupportedCss,
+  };
+}

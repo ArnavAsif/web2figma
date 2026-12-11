@@ -1,0 +1,21 @@
+{
+  "name": "@web2figma/figma-plugin",
+  "version": "1.2.0",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@web2figma/asset-manager": "*",
+    "@web2figma/shared-schema": "*",
+    "jszip": "^3.10.1",
+    "lucide-react": "^0.469.0",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0"
+  },
+  "devDependencies": {
+    "vite-plugin-singlefile": "^2.0.3"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "typecheck": "tsc -p tsconfig.code.json --noEmit && tsc -p tsconfig.ui.json --noEmit"
+  }
+}

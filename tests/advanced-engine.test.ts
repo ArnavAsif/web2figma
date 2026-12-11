@@ -300,7 +300,7 @@ describe('Advanced v1.1.0 Web2Figma Engine Upgrades', () => {
         <p id="rich-para" style="font-size:16px;color:#0f172a;text-shadow:0px 1px 2px rgba(0,0,0,0.2);">
           Ship <strong style="font-weight:700;color:#2563eb;">faster</strong> with <a href="https://web2figma.dev" style="text-decoration:underline;color:#2563eb;">Web2Figma</a>
         </p>
-        <div id="rotated-badge" style="transform:rotate(15deg);background-color:#2563eb;width:80px;height:32px;clip-path:polygon(0 0, 100% 0, 90% 100%, 0 100%);"></div>
+        <div id="rotated-badge" style="transform:rotate(15deg);background-color:#2563eb;width:80px;height:32px;clip-path:url(#external-clip);"></div>
         <video id="demo-vid" poster="${pngDataUri}" style="width:480px;height:270px;object-fit:cover;"></video>
       </section>
 

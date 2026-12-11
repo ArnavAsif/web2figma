@@ -14,6 +14,7 @@ import {
   parseCssColor,
   splitTopLevelCommas,
 } from './colorParser.js';
+import { parseCssClipPath, type ParsedClipPath } from './clipPathMapper.js';
 
 export interface MappedStyles {
   fills: Paint[];
@@ -28,6 +29,8 @@ export interface MappedStyles {
   /** True pre-transform local box size when CSS rotation/skew inflated getBoundingClientRect()'s AABB */
   localWidth?: number;
   localHeight?: number;
+  /** Parsed CSS `clip-path` vector / mask alternative when supported */
+  parsedClipPath?: ParsedClipPath;
   blendMode: FigmaBlendMode;
   unsupportedCss: Record<string, string>;
 }
@@ -306,6 +309,99 @@ export function parseTextShadows(textShadow: string | undefined): Effect[] {
   return effects;
 }
 
+/**
+ * Extracts parenthesis-balanced CSS `filter` function calls (e.g. `drop-shadow(rgba(...) 0px 14px 18px)`, `blur(8px)`).
+ */
+function parseCssFilterFunctions(rawFilter: string): Array<{ name: string; args: string; full: string }> {
+  const fns: Array<{ name: string; args: string; full: string }> = [];
+  let i = 0;
+  const len = rawFilter.length;
+  while (i < len) {
+    while (i < len && /\s/.test(rawFilter[i]!)) i += 1;
+    if (i >= len) break;
+    const start = i;
+    while (i < len && /[a-zA-Z-]/.test(rawFilter[i]!)) i += 1;
+    const name = rawFilter.slice(start, i).toLowerCase();
+    if (i >= len || rawFilter[i] !== '(') {
+      while (i < len && !/\s/.test(rawFilter[i]!)) i += 1;
+      continue;
+    }
+    const argsStart = i + 1;
+    let depth = 0;
+    while (i < len) {
+      if (rawFilter[i] === '(') depth += 1;
+      else if (rawFilter[i] === ')') {
+        depth -= 1;
+        if (depth === 0) {
+          fns.push({
+            name,
+            args: rawFilter.slice(argsStart, i).trim(),
+            full: rawFilter.slice(start, i + 1),
+          });
+          i += 1;
+          break;
+        }
+      }
+      i += 1;
+    }
+  }
+  return fns;
+}
+
+/**
+ * Maps CSS `outline: <color> <style> <width>` into a Figma OUTSIDE stroke when no border exists.
+ */
+function parseOutlineStroke(rawOutline: string | undefined): Stroke | null {
+  if (!rawOutline || rawOutline === 'none') return null;
+  const trimmed = rawOutline.trim();
+  if (/\b(?:none|hidden)\b/i.test(trimmed)) return null;
+
+  let working = trimmed;
+  let colorStr: string | undefined;
+  const funcMatch =
+    /(rgba?\([^)]+\)|hsla?\([^)]+\)|oklab\([^)]+\)|oklch\([^)]+\)|color\([^)]+\))/i.exec(working);
+  if (funcMatch && funcMatch[1]) {
+    colorStr = funcMatch[1];
+    working = working.replace(funcMatch[1], '').trim();
+  }
+
+  let width = 0;
+  let style: 'SOLID' | 'DASHED' | 'DOTTED' = 'SOLID';
+  for (const tok of working.split(/\s+/).filter(Boolean)) {
+    const lower = tok.toLowerCase();
+    if (/^[\d.]+px$/i.test(lower)) {
+      width = parseFloat(lower);
+    } else if (lower === 'dashed') {
+      style = 'DASHED';
+    } else if (lower === 'dotted') {
+      style = 'DOTTED';
+    } else if (lower === 'solid' || lower === 'double' || lower === 'groove' || lower === 'ridge') {
+      style = 'SOLID';
+    } else if (!colorStr) {
+      colorStr = tok;
+    }
+  }
+
+  if (width <= 0) return null;
+  const color = parseCssColor(colorStr);
+  if (!isVisibleColor(color)) return null;
+
+  const dashPattern =
+    style === 'DASHED'
+      ? [Math.max(4, width * 3), Math.max(3, width * 2)]
+      : style === 'DOTTED'
+        ? [Math.max(1, width), Math.max(2, width * 2)]
+        : undefined;
+
+  return {
+    color,
+    weight: width,
+    align: 'OUTSIDE',
+    style,
+    ...(dashPattern ? { dashPattern } : {}),
+  };
+}
+
 function mapBorderStrokes(raw: RawElementNode, options: CaptureOptions): Stroke[] {
   if (!options.includeBordersAndShadows) return [];
 
@@ -434,31 +530,46 @@ export function mapVisualStyles(
     });
   }
 
-  // 3. Strokes (borders)
+  // 3. Strokes (borders, with CSS outline mapped cleanly to OUTSIDE stroke when no border exists)
   const strokes = mapBorderStrokes(raw, options);
+  if (strokes.length === 0 && options.includeBordersAndShadows) {
+    const outlineStroke = parseOutlineStroke(raw.visual.outline);
+    if (outlineStroke) strokes.push(outlineStroke);
+  }
 
-  // 4. Effects (box-shadows + filter blur + backdrop-filter BACKGROUND_BLUR)
+  // 4. Effects (box-shadows + filter blur + filter drop-shadow + backdrop-filter BACKGROUND_BLUR)
   const effects: Effect[] = [];
   if (options.includeBordersAndShadows) {
     effects.push(...parseBoxShadows(raw.visual.boxShadow));
   }
 
   if (raw.visual.filter && raw.visual.filter !== 'none') {
-    const blurMatch = /blur\(([\d.]+)px\)/i.exec(raw.visual.filter);
-    if (blurMatch && blurMatch[1]) {
-      const radius = parseFloat(blurMatch[1]);
-      if (Number.isFinite(radius) && radius > 0) {
-        effects.push({
-          type: 'LAYER_BLUR',
-          visible: true,
-          radius,
-        });
+    const filterFns = parseCssFilterFunctions(raw.visual.filter);
+    const unhandledFilters: string[] = [];
+    for (const fn of filterFns) {
+      if (fn.name === 'blur') {
+        const radius = parseFloat(fn.args);
+        if (Number.isFinite(radius) && radius > 0) {
+          effects.push({
+            type: 'LAYER_BLUR',
+            visible: true,
+            radius,
+          });
+        }
+      } else if (fn.name === 'drop-shadow') {
+        if (options.includeBordersAndShadows) {
+          const dropShadow = parseSingleShadow(fn.args, false);
+          if (dropShadow) {
+            effects.push(dropShadow);
+          }
+        }
+      } else if (raw.tag.toLowerCase() !== 'img') {
+        // Color filters on <img> are baked into the rasterized PNG; only report remaining filters on non-img elements
+        unhandledFilters.push(fn.full);
       }
     }
-    // Check if non-blur CSS filters exist (note: color filters on <img> are baked cleanly into the rasterized PNG!)
-    const strippedBlur = raw.visual.filter.replace(/blur\([^)]+\)/gi, '').trim();
-    if (strippedBlur.length > 0 && raw.tag.toLowerCase() !== 'img') {
-      unsupportedCss.filter = raw.visual.filter;
+    if (unhandledFilters.length > 0) {
+      unsupportedCss.filter = unhandledFilters.join(' ');
     }
   }
 
@@ -480,13 +591,21 @@ export function mapVisualStyles(
     }
   }
 
+  // Parse CSS clip-path into a real Figma VECTOR shape or `isMask = true` vector mask alternative!
+  // Only report UNSUPPORTED_CSS when clip-path uses an unresolvable reference like `url(#external)`.
+  let parsedClipPath: ParsedClipPath | undefined;
   if (raw.visual.clipPath && raw.visual.clipPath !== 'none') {
-    unsupportedCss.clipPath = raw.visual.clipPath;
-    warnings.push({
-      code: 'UNSUPPORTED_CSS',
-      nodeId: raw.id,
-      message: `CSS clip-path ("${raw.visual.clipPath}") cannot be mapped 1:1; approximated with bounding box.`,
-    });
+    const parsed = parseCssClipPath(raw.visual.clipPath, raw.geometry.width, raw.geometry.height);
+    if (parsed) {
+      parsedClipPath = parsed;
+    } else {
+      unsupportedCss.clipPath = raw.visual.clipPath;
+      warnings.push({
+        code: 'UNSUPPORTED_CSS',
+        nodeId: raw.id,
+        message: `CSS clip-path ("${raw.visual.clipPath}") cannot be mapped 1:1; approximated with bounding box.`,
+      });
+    }
   }
 
   // 5. Transform rotation & pre-transform local box decomposition
@@ -548,6 +667,7 @@ export function mapVisualStyles(
     rotation: transformInfo.rotationDeg,
     ...(transformInfo.localWidth !== undefined ? { localWidth: transformInfo.localWidth } : {}),
     ...(transformInfo.localHeight !== undefined ? { localHeight: transformInfo.localHeight } : {}),
+    ...(parsedClipPath ? { parsedClipPath } : {}),
     blendMode: mapBlendMode(raw.visual.mixBlendMode),
     unsupportedCss,
   };

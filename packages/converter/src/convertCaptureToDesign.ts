@@ -15,6 +15,7 @@ import {
   type Web2FigmaDocument,
 } from '@web2figma/shared-schema';
 import { buildQualityReport } from './fidelityValidator.js';
+import { detectCssBorderTriangle } from './clipPathMapper.js';
 import { isVisibleColor, parseCssColor } from './colorParser.js';
 import { mapLayout } from './layoutMapper.js';
 import {
@@ -535,6 +536,7 @@ function convertRawNode(
       itemSpacing: 0,
       constraints: { horizontal: 'MIN', vertical: 'MIN' },
       imageAssetId: assetId,
+      ...(styles.parsedClipPath ? { clipMaskSvg: styles.parsedClipPath.maskSvg } : {}),
       children: [],
       metadata: {
         sourceTag: raw.tag,
@@ -660,6 +662,86 @@ function convertRawNode(
 
   // LINE (<hr>), RECTANGLE, or ELLIPSE
   if (nodeType === 'LINE' || nodeType === 'RECTANGLE' || nodeType === 'ELLIPSE') {
+    // Classic CSS 0x0 border triangle hack (1 colored border + 2 transparent adjacent borders) -> crisp triangle VECTOR!
+    const borderTriangleSvg = options.includeSvgs ? detectCssBorderTriangle(raw) : null;
+    if (borderTriangleSvg) {
+      return {
+        id: raw.id,
+        type: 'VECTOR',
+        name: `${name} Triangle`,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: 'EDITABLE',
+        fills: [],
+        strokes: [],
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        svgMarkup: borderTriangleSvg,
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          isPseudo: raw.isPseudo,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+        },
+      };
+    }
+
+    // CSS `clip-path` leaf shape (e.g. `polygon(0px 0px, 100% 0px, 50% 100%)` triangle/chevron/hexagon)
+    // -> real editable Figma VECTOR shape with its solid/gradient fill!
+    if (options.includeSvgs && styles.parsedClipPath && !raw.backgroundAssetId) {
+      return {
+        id: raw.id,
+        type: 'VECTOR',
+        name: `${name} Shape`,
+        x: relX,
+        y: relY,
+        width: Math.max(1, finalWidth),
+        height: Math.max(1, finalHeight),
+        ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
+        ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
+        reconstructionStrategy: 'EDITABLE',
+        fills: [],
+        strokes: [],
+        effects: styles.effects,
+        opacity: styles.opacity,
+        cornerRadius: { topLeft: 0, topRight: 0, bottomRight: 0, bottomLeft: 0 },
+        clipping: false,
+        layoutMode: 'NONE',
+        primaryAxisSizingMode: 'FIXED',
+        counterAxisSizingMode: 'FIXED',
+        ...(isAbsInAutoLayout ? { layoutPositioning: 'ABSOLUTE' as const } : {}),
+        padding: { top: 0, right: 0, bottom: 0, left: 0 },
+        itemSpacing: 0,
+        constraints: { horizontal: 'MIN', vertical: 'MIN' },
+        svgMarkup: styles.parsedClipPath.buildFilledSvg(styles.fills),
+        children: [],
+        metadata: {
+          sourceTag: raw.tag,
+          sourceId: raw.elementId,
+          sourceClasses: raw.classNames,
+          isPseudo: raw.isPseudo,
+          positionMode: posMode,
+          ...(zIndex !== undefined ? { zIndex } : {}),
+        },
+      };
+    }
+
     // Leaf shape / ::before / ::after whose CSS `background-image` resolved to an inline SVG
     // (e.g. `background-image: url("data:image/svg+xml;charset=UTF-8,...")` arrow icons) -> crisp VECTOR node!
     const bgAssetId = raw.backgroundAssetId;
@@ -959,6 +1041,7 @@ function convertRawNode(
       ? { counterAxisSpacing: layout.counterAxisSpacing }
       : {}),
     constraints: { horizontal: 'MIN', vertical: 'MIN' },
+    ...(styles.parsedClipPath ? { clipMaskSvg: styles.parsedClipPath.maskSvg } : {}),
     children: convertedChildren,
     metadata: {
       sourceTag: raw.tag,

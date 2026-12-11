@@ -369,6 +369,17 @@ function parseColorStops(tokens: string[]): GradientStop[] {
       }
     }
 
+    // Try extracting trailing angle stop for conic-gradient e.g. "#ff0000 90deg" or "#00ff00 0.5turn"
+    const angleMatch = /^(.*?)\s+(-?[\d.]+(?:deg|turn|rad|grad))\s*$/i.exec(trimmed);
+    if (angleMatch) {
+      const color = parseCssColor(angleMatch[1]);
+      if (color) {
+        const deg = parseAngleDegToken(angleMatch[2]!.toLowerCase());
+        rawStops.push({ color, position: clamp01(deg / 360) });
+        continue;
+      }
+    }
+
     // Try extracting trailing px (approximate as undefined to evenly distribute)
     const pxMatch = /^(.*?)\s+(-?[\d.]+px)\s*$/.exec(trimmed);
     if (pxMatch) {
@@ -460,6 +471,34 @@ export function parseSingleCssGradient(layer: string): GradientPaint | null {
           [1, 0, 0],
           [0, 1, 0],
         ],
+        visible: true,
+      };
+    }
+  }
+
+  // conic-gradient([from angle] [at cx cy], stop1, stop2, ...) -> Native Figma GRADIENT_ANGULAR!
+  const conicMatch = /^(?:repeating-)?conic-gradient\(([\s\S]+)\)$/i.exec(trimmed);
+  if (conicMatch && conicMatch[1]) {
+    const args = splitTopLevelCommas(conicMatch[1]);
+    if (args.length < 2) return null;
+
+    let fromAngleDeg = 0;
+    let stopStartIdx = 0;
+    const firstArg = args[0]!.trim().toLowerCase();
+    if (firstArg.startsWith('from ') || firstArg.startsWith('at ')) {
+      const fromMatch = /from\s+(-?[\d.]+(?:deg|rad|turn|grad))/i.exec(firstArg);
+      if (fromMatch && fromMatch[1]) {
+        fromAngleDeg = parseAngleDegToken(fromMatch[1]);
+      }
+      stopStartIdx = 1;
+    }
+
+    const stops = parseColorStops(args.slice(stopStartIdx));
+    if (stops.length >= 2) {
+      return {
+        type: 'GRADIENT_ANGULAR',
+        gradientStops: stops,
+        gradientTransform: cssAngleToFigmaMatrix(fromAngleDeg),
         visible: true,
       };
     }

@@ -136,7 +136,10 @@ async function createTextNode(
   // CRITICAL FIX (background-clip: text): If node.fills contains a gradient (or image) fill,
   // apply it directly to TextNode.fills instead of overwriting it with solid typo.color!
   const hasGradientTextFill = node.fills.some(
-    (f) => f.type === 'GRADIENT_LINEAR' || f.type === 'GRADIENT_RADIAL',
+    (f) =>
+      f.type === 'GRADIENT_LINEAR' ||
+      f.type === 'GRADIENT_RADIAL' ||
+      f.type === 'GRADIENT_ANGULAR',
   );
   if (hasGradientTextFill) {
     const paints = buildFigmaPaints(node.fills, ctx.imageStore);
@@ -495,6 +498,48 @@ function positionChildInsideParent(
 }
 
 /**
+ * Applies a CSS `clip-path` SVG shape as a native Figma vector mask (`isMask = true`) grouped
+ * cleanly with the target IMAGE or FRAME node so clipped images & sections match the browser!
+ */
+function applyClipPathMaskIfPresent(
+  targetScene: SceneNode,
+  node: DesignNode,
+  parent: BaseNode & ChildrenMixin,
+  scale: number,
+): SceneNode {
+  if (!node.clipMaskSvg) return targetScene;
+  try {
+    const maskSvgFrame = figma.createNodeFromSvg(node.clipMaskSvg);
+    maskSvgFrame.resize(clampDim(node.width * scale), clampDim(node.height * scale));
+    const maskNode: SceneNode =
+      maskSvgFrame.children && maskSvgFrame.children.length === 1
+        ? maskSvgFrame.children[0]!
+        : maskSvgFrame;
+
+    const offsetX = maskNode !== maskSvgFrame ? maskNode.x : 0;
+    const offsetY = maskNode !== maskSvgFrame ? maskNode.y : 0;
+
+    parent.appendChild(maskNode);
+    if (maskNode !== maskSvgFrame) {
+      maskSvgFrame.remove();
+    }
+
+    maskNode.name = `${node.name || 'Clip'} Mask`;
+    maskNode.x = targetScene.x + offsetX;
+    maskNode.y = targetScene.y + offsetY;
+    if ('isMask' in maskNode) {
+      maskNode.isMask = true;
+    }
+
+    const maskedGroup = figma.group([maskNode, targetScene], parent);
+    maskedGroup.name = node.name || 'Masked Layer';
+    return maskedGroup;
+  } catch {
+    return targetScene;
+  }
+}
+
+/**
  * Recursively generates editable Figma nodes from a Web2Figma DesignNode tree.
  */
 export async function generateFigmaNode(
@@ -528,7 +573,7 @@ export async function generateFigmaNode(
       parent.appendChild(imgNode);
       positionChildInsideParent(imgNode, node, parentAutoLayout, scale);
       ctx.created += 1;
-      return imgNode;
+      return applyClipPathMaskIfPresent(imgNode, node, parent, scale);
     }
 
     if (node.type === 'VECTOR') {
@@ -639,7 +684,7 @@ export async function generateFigmaNode(
       return grp;
     }
 
-    return frame;
+    return !isRoot ? applyClipPathMaskIfPresent(frame, node, parent, scale) : frame;
   } catch (err) {
     const reason = err instanceof Error ? err.message : String(err);
     ctx.failed += 1;

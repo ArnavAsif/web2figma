@@ -1,4 +1,5 @@
 export * from './colorParser.js';
+export * from './clipPathMapper.js';
 export * from './styleMapper.js';
 export * from './typographyMapper.js';
 export * from './layoutMapper.js';

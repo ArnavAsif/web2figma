@@ -11,6 +11,7 @@ import {
 import {
   convertCaptureToDesign,
   extractTransformRotation,
+  parseCssClipPath,
   parseCssColor,
   parseSingleCssGradient,
 } from '@web2figma/converter';
@@ -100,6 +101,7 @@ function installV120MockFigma(availableFonts: Array<{ family: string; style: str
       fills: [],
       strokes: [],
       effects: [],
+      isMask: false,
       children,
       removed: false,
       resize(w: number, h: number) {
@@ -867,7 +869,7 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
   });
 
   it('[v1.3.0 Heavy Animations & Tipalti fidelity] settles WAAPI finite entrances, pauses infinite marquees, locks scroll-revealed AOS/Framer sections without exposing hidden menus, unwraps <picture>, and handles planar matrix3d', async () => {
-    expect(APP_VERSION).toBe('1.6.0');
+    expect(APP_VERSION).toBe('1.7.0');
     expect(SCHEMA_VERSION).toBe('1.1.0');
     expect(DEFAULT_CAPTURE_OPTIONS.maxScrollSteps).toBeGreaterThanOrEqual(45);
 
@@ -1382,5 +1384,118 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
     await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
     expect(createdNodes.some((n) => n.type === 'TEXT')).toBe(true);
     expect(rangeFillCalls.some((c) => c.fills.some((f) => f.type === 'GRADIENT_LINEAR'))).toBe(true);
+  });
+
+  it('[v1.7.0 Native Figma Alternatives for Unsupported CSS] converts clip-path polygon/circle/inset into editable VECTORs & Figma isMask vector masks, conic-gradient to GRADIENT_ANGULAR, filter:drop-shadow to DROP_SHADOW, outline to OUTSIDE stroke, and CSS border triangles to VECTORs', async () => {
+    // 1. Direct unit tests for parseCssClipPath
+    const triClip = parseCssClipPath('polygon(0px 0px, 100% 0px, 50% 100%)', 40, 20);
+    expect(triClip?.kind).toBe('polygon');
+    expect(triClip?.maskSvg).toContain('points="0,0 40,0 20,20"');
+
+    const circleClip = parseCssClipPath('circle(50% at 50% 50%)', 100, 100);
+    expect(circleClip?.kind).toBe('circle');
+    expect(circleClip?.maskSvg).toContain('<circle');
+
+    const insetClip = parseCssClipPath('inset(10px 20px round 8px)', 200, 100);
+    expect(insetClip?.kind).toBe('inset');
+    expect(insetClip?.maskSvg).toContain('rx="8"');
+
+    // 2. conic-gradient() -> native Figma GRADIENT_ANGULAR
+    const conic = parseSingleCssGradient('conic-gradient(from 90deg, #ff0000 0deg, #00ff00 180deg, #0000ff 360deg)');
+    expect(conic?.type).toBe('GRADIENT_ANGULAR');
+    expect(conic?.gradientStops).toHaveLength(3);
+
+    // 3. End-to-end capture: leaf clip-path triangle (ZERO UNSUPPORTED_CSS warnings!),
+    //    clipped <img> (Figma isMask=true), filter:drop-shadow, outline, and CSS 0x0 border triangle!
+    document.body.innerHTML = `
+      <div id="clip-triangle" style="background-color:rgb(255, 189, 1);"></div>
+      <img id="clip-photo" src="${PNG_DATA_URI}" alt="Clipped" />
+      <div id="shadow-outline-card" style="background-color:rgb(255, 255, 255);outline:2px solid rgb(37, 99, 235);">Card</div>
+      <div id="css-border-caret" style="border-left:8px solid transparent;border-right:8px solid transparent;border-top:8px solid rgb(20, 20, 20);"></div>
+    `;
+
+    const clipTri = document.getElementById('clip-triangle')!;
+    const clipImg = document.getElementById('clip-photo') as HTMLImageElement;
+    const shadowCard = document.getElementById('shadow-outline-card')!;
+    const borderCaret = document.getElementById('css-border-caret')!;
+
+    assignRect(clipTri, 20, 20, 40, 20);
+    assignRect(clipImg, 100, 20, 120, 120);
+    Object.defineProperty(clipImg, 'complete', { configurable: true, value: true });
+    Object.defineProperty(clipImg, 'naturalWidth', { configurable: true, value: 120 });
+    Object.defineProperty(clipImg, 'naturalHeight', { configurable: true, value: 120 });
+    assignRect(shadowCard, 260, 20, 180, 80);
+    assignRect(borderCaret, 480, 20, 16, 8);
+
+    const baseStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+      const st = baseStyle(el);
+      if (el.id === 'clip-triangle') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'clipPath') return 'polygon(0px 0px, 100% 0px, 50% 100%)';
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      if (el.id === 'clip-photo') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'clipPath') return 'polygon(0px 0px, 100% 0px, 50% 100%)';
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      if (el.id === 'shadow-outline-card') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'filter') return 'drop-shadow(rgba(0, 0, 0, 0.4) 0px 8px 16px)';
+            if (prop === 'outline') return 'rgb(37, 99, 235) solid 2px';
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      return st;
+    }) as typeof window.getComputedStyle;
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // ZERO UNSUPPORTED_CSS warnings for polygon clip-path or drop-shadow!
+    expect(design.warnings.filter((w) => w.code === 'UNSUPPORTED_CSS')).toHaveLength(0);
+
+    // Leaf polygon clip-path became an editable VECTOR triangle with exact #FFBD01 fill!
+    const triNode = findNode(design.root, (n) => n.metadata?.sourceId === 'clip-triangle');
+    expect(triNode?.type).toBe('VECTOR');
+    expect(triNode?.svgMarkup).toContain('points="0,0 40,0 20,20"');
+    expect(triNode?.svgMarkup).toContain('rgb(255,189,1)');
+
+    // Clipped <img> carries clipMaskSvg & Figma plugin creates an `isMask = true` vector mask group!
+    const clippedImgNode = findNode(design.root, (n) => n.metadata?.sourceId === 'clip-photo');
+    expect(clippedImgNode?.type).toBe('IMAGE');
+    expect(clippedImgNode?.clipMaskSvg).toContain('<polygon');
+
+    // filter: drop-shadow -> native DROP_SHADOW effect, outline -> OUTSIDE stroke!
+    const cardNode = findNode(design.root, (n) => n.metadata?.sourceId === 'shadow-outline-card');
+    expect(cardNode?.effects.some((e) => e.type === 'DROP_SHADOW' && e.radius === 16)).toBe(true);
+    expect(cardNode?.strokes[0]?.align).toBe('OUTSIDE');
+    expect(cardNode?.strokes[0]?.weight).toBe(2);
+
+    // CSS 0x0 border triangle hack -> editable VECTOR triangle!
+    const caretNode = findNode(design.root, (n) => n.metadata?.sourceId === 'css-border-caret');
+    expect(caretNode?.type).toBe('VECTOR');
+    expect(caretNode?.svgMarkup).toContain('<polygon');
+
+    // Verify Figma plugin applies `isMask = true` vector mask cleanly during import
+    const { createdNodes } = installV120MockFigma([{ family: 'Inter', style: 'Regular' }]);
+    const importer = new FigmaDesignImporter();
+    await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
+    expect(createdNodes.some((n) => n.isMask === true)).toBe(true);
   });
 });

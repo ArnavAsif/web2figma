@@ -64,7 +64,7 @@ export interface SolidPaint {
 }
 
 export interface GradientPaint {
-  type: 'GRADIENT_LINEAR' | 'GRADIENT_RADIAL';
+  type: 'GRADIENT_LINEAR' | 'GRADIENT_RADIAL' | 'GRADIENT_ANGULAR';
   gradientStops: GradientStop[];
   /** 2x3 Figma affine transform matrix [[a,b,tx],[c,d,ty]] */
   gradientTransform: [[number, number, number], [number, number, number]];
@@ -242,6 +242,8 @@ export interface DesignNode {
   imageAssetId?: string;
   svgAssetId?: string;
   svgMarkup?: string;
+  /** Optional sanitized SVG shape used as a Figma vector mask (`isMask = true`) for CSS `clip-path` */
+  clipMaskSvg?: string;
   children: DesignNode[];
   metadata?: NodeMetadata;
 }

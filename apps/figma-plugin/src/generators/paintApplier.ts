@@ -110,7 +110,11 @@ export function buildFigmaPaints(
         opacity: alpha,
         visible: true,
       });
-    } else if (p.type === 'GRADIENT_LINEAR' || p.type === 'GRADIENT_RADIAL') {
+    } else if (
+      p.type === 'GRADIENT_LINEAR' ||
+      p.type === 'GRADIENT_RADIAL' ||
+      p.type === 'GRADIENT_ANGULAR'
+    ) {
       if (p.gradientStops.length < 2) continue;
       const stops: ColorStop[] = p.gradientStops.map((s) => ({
         position: clamp01(s.position),

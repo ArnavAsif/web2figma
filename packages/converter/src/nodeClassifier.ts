@@ -101,9 +101,17 @@ export function classifyNodeType(raw: RawElementNode, styles: MappedStyles): Des
     return 'IMAGE';
   }
 
-  // Interactive buttons and styled links remain FRAMEs so they hold background + border + editable TEXT child
+  // Interactive buttons and padded navigation links remain FRAMEs so they hold background,
+  // border, AND exact clickable padding (`padding: 16px 28px`) around their centered TEXT child!
   if (tag === 'button' || raw.role === 'button') {
     return 'FRAME';
+  }
+
+  if (tag === 'a') {
+    const p = raw.geometry.padding;
+    if (p.top > 2 || p.right > 2 || p.bottom > 2 || p.left > 2) {
+      return 'FRAME';
+    }
   }
 
   if (tag === 'input' || tag === 'textarea' || tag === 'select') {

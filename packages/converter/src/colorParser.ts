@@ -335,20 +335,20 @@ function parseDirectionAngleDeg(token: string): number | null {
 }
 
 /**
- * Converts a CSS linear-gradient angle (0deg = bottom->top, 90deg = left->right, 180deg = top->bottom)
- * into Figma's 2x3 normalized gradientTransform matrix.
+ * Converts a CSS linear-gradient angle (0deg = bottom->top, 90deg = left->right,
+ * 135deg = top-left->bottom-right, 180deg = top->bottom) into Figma's exact 2x3
+ * normalized `gradientTransform` matrix (mapping Node UV (u,v) -> gradient axis g in [0,1]).
  */
 function cssAngleToFigmaMatrix(angleDeg: number): [[number, number, number], [number, number, number]] {
-  // CSS angle 90deg = pointing right (+X), which is Figma identity rotation 0 rad
-  const rad = ((angleDeg - 90) * Math.PI) / 180;
-  const cos = Math.cos(rad);
-  const sin = Math.sin(rad);
-  // Rotate around center (0.5, 0.5)
-  const tx = 0.5 - 0.5 * cos + 0.5 * sin;
-  const ty = 0.5 - 0.5 * sin - 0.5 * cos;
+  const rad = (angleDeg * Math.PI) / 180;
+  // Direction vector along which gradient progresses from 0% -> 100% in screen coords (+X right, +Y down)
+  const dx = Math.sin(rad);
+  const dy = -Math.cos(rad);
+  const tx = 0.5 - 0.5 * dx - 0.5 * dy;
+  const ty = 0.5 + 0.5 * dy - 0.5 * dx;
   return [
-    [Number(cos.toFixed(6)), Number((-sin).toFixed(6)), Number(tx.toFixed(6))],
-    [Number(sin.toFixed(6)), Number(cos.toFixed(6)), Number(ty.toFixed(6))],
+    [Number(dx.toFixed(6)), Number(dy.toFixed(6)), Number(tx.toFixed(6))],
+    [Number((-dy).toFixed(6)), Number(dx.toFixed(6)), Number(ty.toFixed(6))],
   ];
 }
 

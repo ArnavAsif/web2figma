@@ -198,12 +198,19 @@ function convertRawNode(
     parentHasAutoLayout && (posMode === 'ABSOLUTE' || posMode === 'FIXED');
   const strategy = resolveStrategy(styles.unsupportedCss);
 
-  // Rich-text consolidation for inline-formatted paragraphs/headings (e.g. <p>Hello <strong>world</strong></p>)
+  // Rich-text consolidation for inline-formatted paragraphs/headings (e.g. <p>Hello <strong>world</strong></p>,
+  // or <h1><span style="background-clip:text;background-image:linear-gradient(...)">AI built for finance,</span> without sacrificing control</h1>)
   if (!isRoot && nodeType === 'FRAME' && !hasVisualContainerBox(styles)) {
     const rich = tryConsolidateRichText(raw, options);
     if (rich) {
+      const padL = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.left || 0) : 0;
+      const padR = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.right || 0) : 0;
+      const padT = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.top || 0) : 0;
+      const padB = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.bottom || 0) : 0;
+      const contentW = Math.max(1, round2(width - padL - padR));
+      const contentH = Math.max(1, round2(height - padT - padB));
       const typography = options.extractTypography
-        ? mapTypography(raw.typography, { text: rich.text, boxHeight: height })
+        ? mapTypography(raw.typography, { text: rich.text, boxHeight: contentH })
         : undefined;
       const textEffects = [
         ...styles.effects,
@@ -215,10 +222,10 @@ function convertRawNode(
         id: raw.id,
         type: 'TEXT',
         name: buildLayerName({ ...raw, text: rich.text }, 'TEXT'),
-        x: relX,
-        y: relY,
-        width: Math.max(1, width),
-        height: Math.max(1, height),
+        x: round2(relX + padL),
+        y: round2(relY + padT),
+        width: contentW,
+        height: contentH,
         ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
         ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
         reconstructionStrategy: strategy,
@@ -263,8 +270,16 @@ function convertRawNode(
   // TEXT node
   if (nodeType === 'TEXT') {
     const textContent = sanitizeText(raw.text ?? '');
+    const padL = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.left || 0) : 0;
+    const padR = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.right || 0) : 0;
+    const padT = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.top || 0) : 0;
+    const padB = !parentHasAutoLayout ? Math.max(0, raw.geometry.padding.bottom || 0) : 0;
+    const textX = round2(relX + padL);
+    const textY = round2(relY + padT);
+    const textW = Math.max(1, round2(finalWidth - padL - padR));
+    const textH = Math.max(1, round2(finalHeight - padT - padB));
     const typography = options.extractTypography
-      ? mapTypography(raw.typography, { text: textContent, boxHeight: height })
+      ? mapTypography(raw.typography, { text: textContent, boxHeight: textH })
       : undefined;
     const textEffects = [
       ...styles.effects,
@@ -280,13 +295,13 @@ function convertRawNode(
       raw,
       typography,
       textContent,
-      Math.max(1, finalWidth),
-      Math.max(1, finalHeight),
+      textW,
+      textH,
     );
     if (customUnderline && typography) {
       const cleanTypo = { ...typography, textDecoration: 'NONE' as const };
       const frameH = round2(
-        Math.max(Math.max(1, finalHeight), customUnderline.offsetY + customUnderline.thickness),
+        Math.max(textH, customUnderline.offsetY + customUnderline.thickness),
       );
       const textChild: DesignNode = {
         id: `${raw.id}-text`,
@@ -294,8 +309,8 @@ function convertRawNode(
         name,
         x: 0,
         y: 0,
-        width: Math.max(1, finalWidth),
-        height: Math.max(1, finalHeight),
+        width: textW,
+        height: textH,
         reconstructionStrategy: strategy,
         fills:
           styles.textClippedFills.length > 0
@@ -345,9 +360,9 @@ function convertRawNode(
         id: raw.id,
         type: 'FRAME',
         name,
-        x: relX,
-        y: relY,
-        width: Math.max(1, finalWidth),
+        x: textX,
+        y: textY,
+        width: textW,
         height: frameH,
         ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
         ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
@@ -383,10 +398,10 @@ function convertRawNode(
       id: raw.id,
       type: 'TEXT',
       name,
-      x: relX,
-      y: relY,
-      width: Math.max(1, finalWidth),
-      height: Math.max(1, finalHeight),
+      x: textX,
+      y: textY,
+      width: textW,
+      height: textH,
       ...(styles.rotation !== 0 ? { rotation: styles.rotation } : {}),
       ...(styles.blendMode !== 'PASS_THROUGH' ? { blendMode: styles.blendMode } : {}),
       reconstructionStrategy: strategy,
@@ -798,12 +813,12 @@ function convertRawNode(
       }
     }
 
-    // Center single-line button label vertically inside non-Auto-Layout button frames
+    // Center single-line button & padded nav link labels vertically inside non-Auto-Layout frames
     const effectiveLineH =
       typography?.lineHeightPx ??
       (typography ? typography.fontSize * 1.2 : innerHeight);
     const centeredY =
-      !childAutoLayout && isButton && innerHeight > effectiveLineH + 2
+      !childAutoLayout && (isButton || isLink) && innerHeight > effectiveLineH + 2
         ? round2(layout.padding.top + (innerHeight - effectiveLineH) / 2)
         : layout.padding.top;
 
@@ -814,7 +829,7 @@ function convertRawNode(
       x: layout.padding.left,
       y: Math.max(0, centeredY),
       width: innerWidth,
-      height: isButton && typography?.isSingleLine ? round2(Math.min(innerHeight, Math.max(effectiveLineH, typography.fontSize * 1.2))) : innerHeight,
+      height: (isButton || isLink) && typography?.isSingleLine ? round2(Math.min(innerHeight, Math.max(effectiveLineH, typography.fontSize * 1.2))) : innerHeight,
       reconstructionStrategy: 'EDITABLE',
       fills:
         styles.textClippedFills.length > 0

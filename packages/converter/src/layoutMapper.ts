@@ -168,6 +168,113 @@ function childrenFitAutoLayoutAxis(
   return { safe: true, inferredGap: round2(avgGap) };
 }
 
+/**
+ * Universal Auto Layout Geometry Verification Gate:
+ * Mathematically simulates Figma's exact Auto Layout child placement (padding, itemSpacing,
+ * primaryAxisAlignItems, counterAxisAlignItems) and compares every flow child's simulated (x, y)
+ * against Chrome's real `getBoundingClientRect()` position.
+ * If ANY child would drift by more than `MAX_DRIFT_PX` (due to flex-grow, margin:auto, space-around,
+ * mixed align-self, baseline alignment, or exotic CSS on any unknown website), Auto Layout is rejected
+ * so exact pixel coordinates are always preserved!
+ */
+function verifyAutoLayoutMatchesChrome(
+  parent: RawElementNode,
+  axis: 'HORIZONTAL' | 'VERTICAL',
+  reversed: boolean,
+  padding: Padding,
+  spacing: number,
+  primaryAlign: PrimaryAxisAlign,
+  counterAlign: CounterAxisAlign,
+): { matches: boolean; reason?: string } {
+  const MAX_DRIFT_PX = 4.5;
+  const flowChildren = parent.children.filter(isFlowChild);
+  if (flowChildren.length === 0) return { matches: true };
+
+  // Skip simulation if this container has direct text that will be synthesized alongside pseudo-elements
+  if (parent.text?.trim() && flowChildren.every((c) => Boolean(c.isPseudo))) {
+    return { matches: true };
+  }
+
+  const ordered = reversed ? [...flowChildren].reverse() : flowChildren;
+  const parentX = parent.geometry.x;
+  const parentY = parent.geometry.y;
+  const innerW = Math.max(0, parent.geometry.width - padding.left - padding.right);
+  const innerH = Math.max(0, parent.geometry.height - padding.top - padding.bottom);
+  const n = ordered.length;
+
+  if (axis === 'HORIZONTAL') {
+    const totalW = ordered.reduce((acc, c) => acc + c.geometry.width, 0);
+    const effectiveGap =
+      primaryAlign === 'SPACE_BETWEEN' && n > 1
+        ? Math.max(0, (innerW - totalW) / (n - 1))
+        : spacing;
+    const contentW = totalW + effectiveGap * Math.max(0, n - 1);
+    let cursorX = padding.left;
+    if (primaryAlign === 'CENTER') {
+      cursorX = padding.left + (innerW - contentW) / 2;
+    } else if (primaryAlign === 'MAX') {
+      cursorX = padding.left + (innerW - contentW);
+    }
+
+    for (const child of ordered) {
+      const simX = cursorX;
+      let simY = padding.top;
+      if (counterAlign === 'CENTER') {
+        simY = padding.top + (innerH - child.geometry.height) / 2;
+      } else if (counterAlign === 'MAX') {
+        simY = padding.top + (innerH - child.geometry.height);
+      }
+
+      const realX = child.geometry.x - parentX;
+      const realY = child.geometry.y - parentY;
+      if (Math.abs(simX - realX) > MAX_DRIFT_PX || Math.abs(simY - realY) > MAX_DRIFT_PX) {
+        return {
+          matches: false,
+          reason: `Auto Layout simulation drifted from browser geometry (dx=${(simX - realX).toFixed(1)}px, dy=${(simY - realY).toFixed(1)}px); preserved exact coordinates.`,
+        };
+      }
+      cursorX += child.geometry.width + effectiveGap;
+    }
+    return { matches: true };
+  }
+
+  // VERTICAL axis simulation
+  const totalH = ordered.reduce((acc, c) => acc + c.geometry.height, 0);
+  const effectiveGap =
+    primaryAlign === 'SPACE_BETWEEN' && n > 1
+      ? Math.max(0, (innerH - totalH) / (n - 1))
+      : spacing;
+  const contentH = totalH + effectiveGap * Math.max(0, n - 1);
+  let cursorY = padding.top;
+  if (primaryAlign === 'CENTER') {
+    cursorY = padding.top + (innerH - contentH) / 2;
+  } else if (primaryAlign === 'MAX') {
+    cursorY = padding.top + (innerH - contentH);
+  }
+
+  for (const child of ordered) {
+    const simY = cursorY;
+    let simX = padding.left;
+    if (counterAlign === 'CENTER') {
+      simX = padding.left + (innerW - child.geometry.width) / 2;
+    } else if (counterAlign === 'MAX') {
+      simX = padding.left + (innerW - child.geometry.width);
+    }
+
+    const realX = child.geometry.x - parentX;
+    const realY = child.geometry.y - parentY;
+    if (Math.abs(simX - realX) > MAX_DRIFT_PX || Math.abs(simY - realY) > MAX_DRIFT_PX) {
+      return {
+        matches: false,
+        reason: `Auto Layout simulation drifted from browser geometry (dx=${(simX - realX).toFixed(1)}px, dy=${(simY - realY).toFixed(1)}px); preserved exact coordinates.`,
+      };
+    }
+    cursorY += child.geometry.height + effectiveGap;
+  }
+
+  return { matches: true };
+}
+
 function round2(val: number): number {
   return Number.isFinite(val) ? Number(val.toFixed(2)) : 0;
 }
@@ -279,13 +386,40 @@ export function mapLayout(raw: RawElementNode, options: CaptureOptions): MappedL
 
     const spacing =
       explicitGap > 0 ? round2(explicitGap) : Math.max(0, round2(fitCheck.inferredGap));
+    const primaryAlign = mapJustifyContent(raw.layout.justifyContent);
+    const counterAlign = mapAlignItems(raw.layout.alignItems);
+
+    // Run universal geometry verification gate on single-line flex containers so Auto Layout
+    // NEVER shifts or crams children away from Chrome's real rendered positions!
+    if (!isWrapped) {
+      const geoCheck = verifyAutoLayoutMatchesChrome(
+        raw,
+        axis,
+        reversed,
+        padding,
+        spacing,
+        primaryAlign,
+        counterAlign,
+      );
+      if (!geoCheck.matches) {
+        return {
+          ...baseNone,
+          autoLayoutHint: {
+            detected: true,
+            applied: false,
+            reason: geoCheck.reason,
+            sourceDisplay: display,
+          },
+        };
+      }
+    }
 
     return {
       layoutMode: axis,
       primaryAxisSizingMode: 'FIXED',
       counterAxisSizingMode: 'FIXED',
-      primaryAxisAlignItems: mapJustifyContent(raw.layout.justifyContent),
-      counterAxisAlignItems: mapAlignItems(raw.layout.alignItems),
+      primaryAxisAlignItems: primaryAlign,
+      counterAxisAlignItems: counterAlign,
       layoutWrap: isWrapped ? 'WRAP' : 'NO_WRAP',
       padding,
       itemSpacing: spacing,

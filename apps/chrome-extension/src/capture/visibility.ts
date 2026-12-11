@@ -44,11 +44,41 @@ export function isElementHidden(
   const opacity = parseFloat(style.opacity);
   if (Number.isFinite(opacity) && opacity <= 0.001) return true;
 
-  // Screen-reader-only utility pattern (1px x 1px + overflow hidden + clip)
+  // Screen-reader-only / visually-hidden accessibility utility patterns across the web:
+  // 1. Classic `text-indent: -9999px` off-screen accessible text (e.g. `<span>Search</span>` inside icon buttons)
+  const textIndentPx = parseFloat(style.textIndent);
+  if (Number.isFinite(textIndentPx) && textIndentPx <= -999) {
+    return true;
+  }
+
+  // 2. CSS `clip` / `clip-path` visually-hidden patterns (`clip: rect(0,0,0,0)`, `clip-path: inset(50%)`)
+  const clipStr = (style.clip || '').replace(/\s+/g, '');
+  const clipPathStr = (style.clipPath || '').replace(/\s+/g, '').toLowerCase();
+  if (
+    clipStr === 'rect(0px,0px,0px,0px)' ||
+    clipStr === 'rect(1px,1px,1px,1px)' ||
+    clipPathStr === 'inset(50%)' ||
+    clipPathStr === 'inset(100%)'
+  ) {
+    return true;
+  }
+
+  // 3. Classic 1px x 1px + overflow hidden sr-only utility pattern
   if (
     rect.width <= 1 &&
     rect.height <= 1 &&
-    (style.overflow === 'hidden' || style.clip === 'rect(0px, 0px, 0px, 0px)')
+    (style.overflow === 'hidden' || style.overflowX === 'hidden' || style.overflowY === 'hidden')
+  ) {
+    return true;
+  }
+
+  // 4. `font-size: 0` hidden accessible text leaf
+  const fontSizePx = parseFloat(style.fontSize);
+  if (
+    Number.isFinite(fontSizePx) &&
+    fontSizePx < 0.5 &&
+    el.children.length === 0 &&
+    Boolean(el.textContent?.trim())
   ) {
     return true;
   }
@@ -92,13 +122,8 @@ export function isElementHidden(
     }
   }
 
-  // Zero-sized leaf elements with no children and no visible overflow
-  if (
-    rect.width < 0.5 &&
-    rect.height < 0.5 &&
-    el.children.length === 0 &&
-    !el.textContent?.trim()
-  ) {
+  // Zero-sized leaf elements with no visible bounding box (including 0x0 accessible screen-reader spans)
+  if (rect.width < 0.5 && rect.height < 0.5 && el.children.length === 0) {
     return true;
   }
 

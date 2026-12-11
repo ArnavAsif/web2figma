@@ -165,6 +165,8 @@ export interface TextStyleRange {
   start: number;
   end: number;
   typography: TypographyStyle;
+  /** Optional range-specific fills (e.g. `background-clip: text` GRADIENT_LINEAR on an inline span) */
+  fills?: Paint[];
   href?: string;
 }
 

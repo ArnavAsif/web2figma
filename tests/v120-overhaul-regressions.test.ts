@@ -12,6 +12,7 @@ import {
   convertCaptureToDesign,
   extractTransformRotation,
   parseCssColor,
+  parseSingleCssGradient,
 } from '@web2figma/converter';
 import {
   APP_VERSION,
@@ -866,7 +867,7 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
   });
 
   it('[v1.3.0 Heavy Animations & Tipalti fidelity] settles WAAPI finite entrances, pauses infinite marquees, locks scroll-revealed AOS/Framer sections without exposing hidden menus, unwraps <picture>, and handles planar matrix3d', async () => {
-    expect(APP_VERSION).toBe('1.4.0');
+    expect(APP_VERSION).toBe('1.6.0');
     expect(SCHEMA_VERSION).toBe('1.1.0');
     expect(DEFAULT_CAPTURE_OPTIONS.maxScrollSteps).toBeGreaterThanOrEqual(45);
 
@@ -1153,5 +1154,233 @@ describe('Web2Figma v1.2.0 P0/P1/P2 Root-Cause Regression Tests', () => {
     expect(fittedGraphic).toBeDefined();
     expect(fittedGraphic?.width).toBeCloseTo(100, 1);
     expect(fittedGraphic?.height).toBeCloseTo((133 / 681) * 100, 0);
+  });
+
+  it('[v1.5.0 Universal Auto Layout Verification Gate, Screen-Reader Text & Border-Only Pseudo-Elements] prevents flex slot collapse and Auto Layout drift, skips text-indent:-9999px sr-only labels, and captures centered border-left dashed ::before connectors', async () => {
+    document.body.innerHTML = `
+      <div id="tipalti-navbar" style="display:flex;flex-direction:row;padding:16px 26px;">
+        <div id="logo-slot">
+          <a id="logo-anchor" href="https://tipalti.com/" style="display:block;">
+            <svg id="brand-svg" width="92" height="46" viewBox="0 0 92 46"><rect width="92" height="46" fill="#000"/></svg>
+          </a>
+        </div>
+        <div id="nav-links" style="display:flex;flex-direction:row;gap:20px;align-items:center;">
+          <a id="nav-products" href="#p">Products</a>
+          <a id="nav-search" href="#s" style="display:block;">
+            <span id="sr-search" style="display:block;text-indent:-9999px;">Search</span>
+            <svg id="search-svg" width="24" height="24" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8" stroke="#000"/></svg>
+          </a>
+        </div>
+        <a id="nav-cta" href="#start" style="background-color:#ffbd01;">Get Started</a>
+      </div>
+      <div id="connector-box" style="display:flex;justify-content:center;"></div>
+    `;
+
+    const navbar = document.getElementById('tipalti-navbar')!;
+    const logoSlot = document.getElementById('logo-slot')!;
+    const logoAnchor = document.getElementById('logo-anchor')!;
+    const brandSvg = document.getElementById('brand-svg')!;
+    const navLinks = document.getElementById('nav-links')!;
+    const navProducts = document.getElementById('nav-products')!;
+    const navSearch = document.getElementById('nav-search')!;
+    const srSearch = document.getElementById('sr-search')!;
+    const searchSvg = document.getElementById('search-svg')!;
+    const navCta = document.getElementById('nav-cta')!;
+    const connectorBox = document.getElementById('connector-box')!;
+
+    // Tipalti navbar geometry: logo slot takes 573px (flex-grow: 1), nav-links at x=600, CTA at x=1273
+    assignRect(navbar, 0, 0, 1425, 90);
+    assignRect(logoSlot, 26, 17, 574, 53);
+    assignRect(logoAnchor, 26, 17, 92, 46);
+    assignRect(brandSvg, 26, 17, 92, 46);
+    assignRect(navLinks, 600, 17, 673, 56);
+    assignRect(navProducts, 600, 35, 80, 20);
+    assignRect(navSearch, 700, 33, 24, 24);
+    assignRect(srSearch, 700, 33, 0, 0);
+    assignRect(searchSvg, 700, 33, 24, 24);
+    assignRect(navCta, 1273, 17, 125, 56);
+    assignRect(connectorBox, 103, 400, 238, 80);
+
+    // Emulate Tipalti's border-left: 2px dashed rgb(20,20,20) ::before connector on #connector-box
+    const baseStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      if (pseudo === '::before' && el.id === 'connector-box') {
+        return {
+          content: '""',
+          width: '0px',
+          height: '80px',
+          position: 'static',
+          backgroundColor: 'rgba(0, 0, 0, 0)',
+          backgroundImage: 'none',
+          borderTopWidth: '0px',
+          borderTopStyle: 'none',
+          borderTopColor: 'transparent',
+          borderRightWidth: '0px',
+          borderRightStyle: 'none',
+          borderRightColor: 'transparent',
+          borderBottomWidth: '0px',
+          borderBottomStyle: 'none',
+          borderBottomColor: 'transparent',
+          borderLeftWidth: '2px',
+          borderLeftStyle: 'dashed',
+          borderLeftColor: 'rgb(20, 20, 20)',
+          fontSize: '16px',
+          color: 'rgb(20, 20, 20)',
+          opacity: '1',
+          display: 'block',
+          overflowX: 'visible',
+          overflowY: 'visible',
+          visibility: 'visible',
+          transform: 'none',
+          getPropertyValue: (prop: string) => {
+            if (prop === 'border-left-width') return '2px';
+            if (prop === 'border-left-style') return 'dashed';
+            if (prop === 'border-left-color') return 'rgb(20, 20, 20)';
+            if (prop.endsWith('-style')) return 'none';
+            if (prop.endsWith('-width')) return '0px';
+            if (prop.endsWith('-color')) return 'transparent';
+            return '';
+          },
+        } as unknown as CSSStyleDeclaration;
+      }
+      if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+      return baseStyle(el);
+    }) as typeof window.getComputedStyle;
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // 1. Visually-hidden `text-indent: -9999px` / 0x0 "Search" span MUST be skipped!
+    expect(findNode(design.root, (n) => n.type === 'TEXT' && n.text === 'Search')).toBeUndefined();
+
+    // 2. Flex-slot wrapper `logo-slot` (574px wide) MUST NOT collapse into 92px and smash nav-links left!
+    const navBarNode = findNode(design.root, (n) => n.metadata?.sourceId === 'tipalti-navbar');
+    const navLinksNode = findNode(design.root, (n) => n.metadata?.sourceId === 'nav-links');
+    const ctaNode = findNode(design.root, (n) => n.metadata?.sourceId === 'nav-cta');
+    expect(navBarNode).toBeDefined();
+    expect(navLinksNode?.x).toBe(600);
+    expect(ctaNode?.x).toBe(1273);
+    if (navBarNode?.layoutMode === 'HORIZONTAL') {
+      // If Auto Layout was preserved, logo-slot wrapper MUST remain 574px wide!
+      const logoSlotNode = findNode(navBarNode, (n) => n.metadata?.sourceId === 'logo-slot');
+      expect(logoSlotNode?.width).toBe(574);
+    }
+
+    // 3. Border-only `::before` vertical dashed connector MUST be captured centered inside #connector-box!
+    const connectorNode = findNode(design.root, (n) => n.metadata?.sourceId === 'connector-box');
+    const dashedLine = connectorNode?.children.find((c) => c.metadata?.isPseudo === 'before');
+    expect(dashedLine).toBeDefined();
+    expect(dashedLine?.width).toBe(2);
+    expect(dashedLine?.height).toBe(80);
+    expect(dashedLine?.x).toBe(118); // (238 - 2) / 2
+    expect(dashedLine?.strokes[0]?.style).toBe('DASHED');
+    expect(dashedLine?.strokes[0]?.leftWeight).toBe(2);
+  });
+
+  it('[v1.6.0 Unified Gradient Rich-Text Heading, Exact CSS Gradient Matrix & Padded Nav Link Alignment] merges inline gradient spans via setRangeFills, maps 180deg/135deg gradients accurately, and preserves padding on transparent nav links', async () => {
+    // 1. Exact CSS -> Figma linear-gradient UV projection matrix (180deg top->bottom & 135deg top-left->bottom-right)
+    const gradDown = parseSingleCssGradient('linear-gradient(180deg, #ff0000 0%, #0000ff 100%)');
+    expect(gradDown?.type).toBe('GRADIENT_LINEAR');
+    if (gradDown?.type === 'GRADIENT_LINEAR') {
+      const m = gradDown.gradientTransform;
+      const gTop = m[0][0] * 0.5 + m[0][1] * 0 + m[0][2];
+      const gBottom = m[0][0] * 0.5 + m[0][1] * 1 + m[0][2];
+      expect(gTop).toBeCloseTo(0, 4);
+      expect(gBottom).toBeCloseTo(1, 4);
+    }
+
+    const gradDiag = parseSingleCssGradient(
+      'linear-gradient(135deg, rgb(255, 242, 209) 0%, rgb(253, 223, 86) 50%, rgb(245, 194, 68) 100%)',
+    );
+    expect(gradDiag?.type).toBe('GRADIENT_LINEAR');
+    if (gradDiag?.type === 'GRADIENT_LINEAR') {
+      const m = gradDiag.gradientTransform;
+      const gTopLeft = m[0][0] * 0 + m[0][1] * 0 + m[0][2];
+      const gCenter = m[0][0] * 0.5 + m[0][1] * 0.5 + m[0][2];
+      const gBottomRight = m[0][0] * 1 + m[0][1] * 1 + m[0][2];
+      expect(gTopLeft).toBeLessThan(gCenter);
+      expect(gCenter).toBeLessThan(gBottomRight);
+    }
+
+    // 2. Unified rich-text gradient heading + padded unstyled nav link
+    document.body.innerHTML = `
+      <a id="nav-products-padded" href="#products" style="display:block;padding:16px 28px;font-size:16px;line-height:20px;color:rgb(20, 20, 20);">Products</a>
+      <h1 id="hero-mixed-h1" style="font-size:64px;line-height:64px;color:rgb(255, 255, 255);padding-bottom:24px;">
+        <span id="hero-grad-span" style="display:inline;background-image:linear-gradient(135deg, rgb(255, 242, 209) 0%, rgb(253, 223, 86) 50%, rgb(245, 194, 68) 100%);">AI built for finance,</span> without sacrificing control
+      </h1>
+    `;
+
+    const navLink = document.getElementById('nav-products-padded')!;
+    const heroH1 = document.getElementById('hero-mixed-h1')!;
+    const heroSpan = document.getElementById('hero-grad-span')!;
+    assignRect(navLink, 751, 17, 118, 56);
+    assignRect(heroH1, 280, 224, 747, 152);
+    assignRect(heroSpan, 280, 220, 458, 72);
+
+    const baseStyle = window.getComputedStyle.bind(window);
+    window.getComputedStyle = ((el: Element, pseudo?: string | null) => {
+      if (pseudo) return { content: 'none' } as CSSStyleDeclaration;
+      const st = baseStyle(el);
+      if (el.id === 'hero-grad-span') {
+        return new Proxy(st, {
+          get(target, prop, receiver) {
+            if (prop === 'backgroundClip') return 'text';
+            if (prop === 'color') return 'rgba(0, 0, 0, 0)';
+            if (prop === 'getPropertyValue') {
+              return (name: string) => {
+                if (name === '-webkit-background-clip') return 'text';
+                if (name === '-webkit-text-fill-color') return 'rgba(0, 0, 0, 0)';
+                return target.getPropertyValue(name);
+              };
+            }
+            const v = Reflect.get(target, prop, receiver);
+            return typeof v === 'function' ? v.bind(target) : v;
+          },
+        });
+      }
+      return st;
+    }) as typeof window.getComputedStyle;
+
+    const design = await executeWebsiteCapture({
+      options: { ...DEFAULT_CAPTURE_OPTIONS, scrollStepDelayMs: 1 },
+      machine: new CaptureStateMachine(),
+    });
+
+    // Padded nav link stays a 118x56 FRAME with its TEXT label indented x=28 and vertically centered inside 56px!
+    const navFrame = findNode(design.root, (n) => n.metadata?.sourceId === 'nav-products-padded');
+    expect(navFrame?.type).toBe('FRAME');
+    expect(navFrame?.width).toBe(118);
+    expect(navFrame?.height).toBe(56);
+    const navText = navFrame?.children.find((c) => c.type === 'TEXT');
+    expect(navText?.text).toBe('Products');
+    expect(navText?.x).toBe(28);
+    expect(navText?.y).toBeGreaterThanOrEqual(16);
+
+    // Mixed gradient <h1> consolidates into ONE editable TEXT node with GRADIENT_LINEAR range fills (ZERO overlap!)
+    const h1Node = findNode(design.root, (n) => n.metadata?.sourceId === 'hero-mixed-h1');
+    expect(h1Node?.type).toBe('TEXT');
+    expect(h1Node?.text).toBe('AI built for finance, without sacrificing control');
+    expect(h1Node?.height).toBe(128); // 152 - 24px padding-bottom
+    expect(h1Node?.textRuns?.length).toBeGreaterThanOrEqual(2);
+    expect(h1Node?.textRuns?.[0]?.fills?.some((f) => f.type === 'GRADIENT_LINEAR')).toBe(true);
+
+    // Verify Figma plugin applies GRADIENT_LINEAR via setRangeFills() on the first range
+    const rangeFillCalls: Array<{ start: number; end: number; fills: Array<{ type: string }> }> = [];
+    const { createdNodes } = installV120MockFigma([{ family: 'Inter', style: 'Regular' }]);
+    const origCreateText = (globalThis as unknown as { figma: { createText: () => Record<string, unknown> } }).figma.createText;
+    (globalThis as unknown as { figma: { createText: () => Record<string, unknown> } }).figma.createText = () => {
+      const tn = origCreateText();
+      tn.setRangeFills = (start: number, end: number, fills: Array<{ type: string }>) => {
+        rangeFillCalls.push({ start, end, fills });
+      };
+      return tn;
+    };
+
+    const importer = new FigmaDesignImporter();
+    await importer.importDocument(design, {}, {}, DEFAULT_FIGMA_IMPORT_OPTIONS, () => {});
+    expect(createdNodes.some((n) => n.type === 'TEXT')).toBe(true);
+    expect(rangeFillCalls.some((c) => c.fills.some((f) => f.type === 'GRADIENT_LINEAR'))).toBe(true);
   });
 });

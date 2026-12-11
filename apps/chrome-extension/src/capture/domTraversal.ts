@@ -174,15 +174,30 @@ function createPseudoNode(
 
   const width = px(pStyle.width);
   const height = px(pStyle.height);
+  const bTopW = pStyle.borderTopStyle !== 'none' && pStyle.borderTopStyle !== 'hidden' ? px(pStyle.borderTopWidth) : 0;
+  const bRightW = pStyle.borderRightStyle !== 'none' && pStyle.borderRightStyle !== 'hidden' ? px(pStyle.borderRightWidth) : 0;
+  const bBottomW = pStyle.borderBottomStyle !== 'none' && pStyle.borderBottomStyle !== 'hidden' ? px(pStyle.borderBottomWidth) : 0;
+  const bLeftW = pStyle.borderLeftStyle !== 'none' && pStyle.borderLeftStyle !== 'hidden' ? px(pStyle.borderLeftWidth) : 0;
+  const isVisibleBorderColor = (c: string | undefined) =>
+    Boolean(c && c !== 'transparent' && c !== 'rgba(0, 0, 0, 0)');
+  const hasVisibleBorder =
+    (bTopW > 0 && isVisibleBorderColor(pStyle.borderTopColor)) ||
+    (bRightW > 0 && isVisibleBorderColor(pStyle.borderRightColor)) ||
+    (bBottomW > 0 && isVisibleBorderColor(pStyle.borderBottomColor)) ||
+    (bLeftW > 0 && isVisibleBorderColor(pStyle.borderLeftColor));
+
   const hasVisibleBg =
     pStyle.backgroundColor !== 'rgba(0, 0, 0, 0)' && pStyle.backgroundColor !== 'transparent';
   const hasBgImg = pStyle.backgroundImage && pStyle.backgroundImage !== 'none';
 
-  if (!contentText.trim() && !hasVisibleBg && !hasBgImg) return null;
-  if (!contentText.trim() && width < 1 && height < 1) return null;
+  if (!contentText.trim() && !hasVisibleBg && !hasBgImg && !hasVisibleBorder) return null;
 
-  const resolvedW = width || Math.max(8, contentText.length * (px(pStyle.fontSize) * 0.6));
-  const resolvedH = height || Math.max(8, px(pStyle.fontSize) * 1.2);
+  const boxW = Math.max(width, bLeftW + bRightW);
+  const boxH = Math.max(height, bTopW + bBottomW);
+  if (!contentText.trim() && boxW < 1 && boxH < 1) return null;
+
+  const resolvedW = boxW || Math.max(8, contentText.length * (px(pStyle.fontSize) * 0.6));
+  const resolvedH = boxH || Math.max(8, px(pStyle.fontSize) * 1.2);
   const pPos = (pStyle.position || 'static').toLowerCase();
 
   let leftCoord = parentRect.left;
@@ -208,18 +223,22 @@ function createPseudoNode(
       topCoord = parentRect.top + (parentRect.height - resolvedH) / 2;
     }
   } else {
-    // In-flow pseudo-element (e.g. ::after arrow icon inside display:flex / inline-flex button)
+    // In-flow pseudo-element (e.g. ::after arrow icon inside flex button, or centered ::before dashed connector line)
     const padL = px(parentStyle.paddingLeft) + px(parentStyle.borderLeftWidth);
     const padR = px(parentStyle.paddingRight) + px(parentStyle.borderRightWidth);
     const padT = px(parentStyle.paddingTop) + px(parentStyle.borderTopWidth);
     const padB = px(parentStyle.paddingBottom) + px(parentStyle.borderBottomWidth);
     const parentAlign = (parentStyle.alignItems || '').toLowerCase();
+    const parentJustify = (parentStyle.justifyContent || '').toLowerCase();
+    const isSoleChild = el.children.length === 0 && !el.textContent?.trim();
     const isVertCentered =
       parentAlign === 'center' ||
       parentStyle.display.includes('inline') ||
       parentStyle.display.includes('flex');
 
-    if (pseudo === 'after') {
+    if (isSoleChild && parentJustify === 'center') {
+      leftCoord = parentRect.left + (parentRect.width - resolvedW) / 2;
+    } else if (pseudo === 'after') {
       leftCoord = Math.max(parentRect.left + padL, parentRect.right - padR - resolvedW);
     } else {
       leftCoord = parentRect.left + padL;
@@ -243,7 +262,7 @@ function createPseudoNode(
     tag: el.tagName.toLowerCase(),
     classNames: [],
     isPseudo: pseudo,
-    isTextLeaf: Boolean(contentText.trim() && !hasVisibleBg && !hasBgImg),
+    isTextLeaf: Boolean(contentText.trim() && !hasVisibleBg && !hasBgImg && !hasVisibleBorder),
     text: contentText.trim() ? sanitizeText(contentText) : undefined,
     geometry: extractGeometry(pseudoRect, pStyle, scrollX, scrollY),
     typography: extractTypography(pStyle, detectedFonts),

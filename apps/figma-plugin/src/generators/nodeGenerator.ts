@@ -164,13 +164,20 @@ async function createTextNode(
       const runFont = await ctx.fontResolver.resolveAndLoad(run.typography);
       textNode.setRangeFontName(start, end, runFont);
       textNode.setRangeFontSize(start, end, Math.max(1, run.typography.fontSize * scale));
-      textNode.setRangeFills(start, end, [
-        {
-          type: 'SOLID',
-          color: toFigmaRGB(run.typography.color),
-          opacity: Math.max(0, Math.min(1, run.typography.color.a)),
-        },
-      ]);
+      if (run.fills && run.fills.length > 0) {
+        const rangePaints = buildFigmaPaints(run.fills, ctx.imageStore);
+        if (rangePaints.length > 0) {
+          textNode.setRangeFills(start, end, rangePaints);
+        }
+      } else {
+        textNode.setRangeFills(start, end, [
+          {
+            type: 'SOLID',
+            color: toFigmaRGB(run.typography.color),
+            opacity: Math.max(0, Math.min(1, run.typography.color.a)),
+          },
+        ]);
+      }
       if (run.typography.textDecoration === 'UNDERLINE') {
         textNode.setRangeTextDecoration(start, end, 'UNDERLINE');
       } else if (run.typography.textDecoration === 'STRIKETHROUGH') {

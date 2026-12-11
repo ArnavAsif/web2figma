@@ -1,10 +1,11 @@
 import {
   sanitizeText,
   type CaptureOptions,
+  type Paint,
   type RawElementNode,
   type TextStyleRange,
 } from '@web2figma/shared-schema';
-import { isVisibleColor, parseCssColor } from './colorParser.js';
+import { isVisibleColor, parseCssBackgroundLayers, parseCssColor } from './colorParser.js';
 import { mapTypography } from './typographyMapper.js';
 
 const RICH_TEXT_CONTAINER_TAGS = new Set([
@@ -47,15 +48,37 @@ const INLINE_TEXT_TAGS = new Set([
   'br',
 ]);
 
+function isTextClippedGradientNode(node: RawElementNode): boolean {
+  const bgClipNorm = (node.visual.backgroundClip ?? '').trim().toLowerCase();
+  const textFillNorm = (node.typography.webkitTextFillColor ?? '').trim().toLowerCase();
+  const hasGradient = (node.visual.backgroundImage || '').toLowerCase().includes('gradient');
+  return (
+    hasGradient &&
+    (bgClipNorm.includes('text') ||
+      textFillNorm === 'transparent' ||
+      textFillNorm === 'rgba(0, 0, 0, 0)')
+  );
+}
+
+function extractTextClippedGradientPaints(node: RawElementNode): Paint[] {
+  if (!isTextClippedGradientNode(node)) return [];
+  const paints: Paint[] = [];
+  for (const layer of parseCssBackgroundLayers(node.visual.backgroundImage)) {
+    if (layer.kind === 'gradient') {
+      paints.push(layer.paint);
+    }
+  }
+  return paints;
+}
+
 function hasBoxChrome(node: RawElementNode): boolean {
-  // Elements using `background-clip: text` apply their gradient/bg to the TEXT glyphs, NOT a container box!
-  const isTextClip = (node.visual.backgroundClip ?? '').trim().toLowerCase() === 'text';
+  // Elements using `background-clip: text` apply their gradient directly to the TEXT glyphs
+  // (via Figma `setRangeFills`), NOT as a container box — allow them to merge cleanly into one TextNode!
+  const isTextClip =
+    (node.visual.backgroundClip ?? '').trim().toLowerCase().includes('text') ||
+    isTextClippedGradientNode(node);
   if (!isTextClip) {
     if (isVisibleColor(parseCssColor(node.visual.backgroundColor))) return true;
-    if (node.visual.backgroundImage && node.visual.backgroundImage !== 'none') return true;
-  } else {
-    // Keep gradient-clipped inline spans (like `<span>Delivered.</span>`) as distinct TEXT nodes
-    // so Figma can apply a true GRADIENT_LINEAR fill directly to that span's text!
     if (node.visual.backgroundImage && node.visual.backgroundImage !== 'none') return true;
   }
   if (node.visual.boxShadow && node.visual.boxShadow !== 'none') return true;
@@ -117,49 +140,56 @@ export function tryConsolidateRichText(
   let fullText = '';
   const runs: TextStyleRange[] = [];
 
-  const collect = (node: RawElementNode, inheritedHref?: string): void => {
-    const childTag = node.tag.toLowerCase();
-    const activeHref = node.href ?? inheritedHref;
+    const collect = (
+      node: RawElementNode,
+      inheritedHref?: string,
+      inheritedFills?: Paint[],
+    ): void => {
+      const childTag = node.tag.toLowerCase();
+      const activeHref = node.href ?? inheritedHref;
+      const ownGradientFills = options.extractColors ? extractTextClippedGradientPaints(node) : [];
+      const activeFills = ownGradientFills.length > 0 ? ownGradientFills : inheritedFills;
 
-    if (childTag === 'br') {
-      fullText += '\n';
-      return;
-    }
-
-    if (node.children.length === 0 && node.text) {
-      const piece = sanitizeText(node.text);
-      if (!piece) return;
-
-      // Insert space between adjacent inline runs when needed
-      if (
-        fullText.length > 0 &&
-        !/[\s(\n]$/.test(fullText) &&
-        !/^[\s.,!?;:)\]]/.test(piece)
-      ) {
-        fullText += ' ';
+      if (childTag === 'br') {
+        fullText += '\n';
+        return;
       }
 
-      const start = fullText.length;
-      fullText += piece;
-      const end = fullText.length;
+      if (node.children.length === 0 && node.text) {
+        const piece = sanitizeText(node.text);
+        if (!piece) return;
 
-      runs.push({
-        start,
-        end,
-        typography: mapTypography(node.typography),
-        ...(activeHref ? { href: activeHref } : {}),
-      });
-      return;
+        // Insert space between adjacent inline runs when needed
+        if (
+          fullText.length > 0 &&
+          !/[\s(\n]$/.test(fullText) &&
+          !/^[\s.,!?;:)\]]/.test(piece)
+        ) {
+          fullText += ' ';
+        }
+
+        const start = fullText.length;
+        fullText += piece;
+        const end = fullText.length;
+
+        runs.push({
+          start,
+          end,
+          typography: mapTypography(node.typography),
+          ...(activeFills && activeFills.length > 0 ? { fills: activeFills } : {}),
+          ...(activeHref ? { href: activeHref } : {}),
+        });
+        return;
+      }
+
+      for (const c of node.children) {
+        collect(c, activeHref, activeFills);
+      }
+    };
+
+    for (const child of raw.children) {
+      collect(child, raw.href, undefined);
     }
-
-    for (const c of node.children) {
-      collect(c, activeHref);
-    }
-  };
-
-  for (const child of raw.children) {
-    collect(child, raw.href);
-  }
 
   if (!fullText.trim() || runs.length === 0) return null;
   return { text: fullText, runs };

@@ -170,7 +170,7 @@ describe('converter CSS-to-Figma engine', () => {
     const flexParent = makeRawNode({
       geometry: {
         ...makeRawNode().geometry,
-        width: 240,
+        width: 208,
         height: 64,
         padding: { top: 12, right: 16, bottom: 12, left: 16 },
       },
